@@ -44,7 +44,10 @@ const parseCookieString = (cookieString) => {
     if (!cookieString) return {}
     const cookies = {}
     cookieString.split(';').forEach(item => {
-        const [key, value] = item.trim().split('=')
+        const idx = item.indexOf('=')
+        if (idx <= 0) return
+        const key = item.slice(0, idx).trim()
+        const value = item.slice(idx + 1).trim()
         if (key && value) {
             cookies[key] = value
         }
@@ -210,8 +213,8 @@ export const request = async (method, url, data = {}, options) => {
 }
 
 export const map_song_list = (song_list) => {
-    return song_list.songs.map(song => {
-        const artists = song.ar || song.artists
+    return (song_list?.songs || []).map(song => {
+        const artists = song.ar || song.artists || []
         return {
             title: song.name,
             album: song.al?.name || song.album?.name || '',

@@ -1,7 +1,13 @@
 /**
  * 首页 / API 文档页
  */
-export const renderHomepage = ({ baseUrl, runtime, port, overseas, version = '3.3.0' }) => `<!DOCTYPE html>
+const escapeHtml = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
+export const renderHomepage = ({ baseUrl: rawBaseUrl, runtime: rawRuntime, port: rawPort, overseas, version: rawVersion = '3.3.0' }) => {
+const baseUrl = escapeHtml(rawBaseUrl)
+const runtime = escapeHtml(rawRuntime)
+const port = escapeHtml(rawPort)
+const version = escapeHtml(rawVersion)
+return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -715,3 +721,4 @@ document.querySelectorAll('.copy').forEach(btn => {
 </script>
 </body>
 </html>`
+}

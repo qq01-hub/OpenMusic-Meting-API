@@ -123,6 +123,7 @@ export const buildRefreshResult = (loginData, fallbackUin, deviceCookie = '') =>
     if (loginData.refresh_key) updates.refresh_key = loginData.refresh_key
     if (loginData.access_token) updates.psrf_qqaccess_token = loginData.access_token
     if (loginData.openid) updates.psrf_qqopenid = loginData.openid
+    if (loginData.unionid) updates.unionid = loginData.unionid
     if (loginData.refresh_token) updates.psrf_qqrefresh_token = loginData.refresh_token
     if (loginData.expired_at) updates.psrf_access_token_expiresAt = String(loginData.expired_at)
     updates.psrf_musickey_createtime = String(loginData.musickeyCreateTime || Math.floor(Date.now() / 1000))

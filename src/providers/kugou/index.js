@@ -424,11 +424,12 @@ const KUGOU_QUALITY_MAP = {
 export const getKugouQuality = (quality = 'standard') => KUGOU_QUALITY_MAP[String(quality).toLowerCase()] || KUGOU_QUALITY_MAP.standard
 
 export const mapKugouLoudness = (info = {}) => {
-  const gain = Number(info.volume)
-  const peak = Number(info.volume_peak)
+  const toFinite = (v) => (v !== null && v !== undefined && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v))) ? Number(v) : undefined
+  const gain = toFinite(info.volume)
+  const peak = toFinite(info.volume_peak)
   const loudness = {}
-  if (Number.isFinite(gain)) loudness.gain = gain
-  if (Number.isFinite(peak)) loudness.peak = peak
+  if (gain !== undefined) loudness.gain = gain
+  if (peak !== undefined) loudness.peak = peak
   return Object.keys(loudness).length ? loudness : undefined
 }
 

@@ -5,9 +5,23 @@ import { lookup as dnsLookup } from 'node:dns/promises'
 import net from 'node:net'
 
 const isPrivateIp = (ip) => {
-    const addr = String(ip || '').trim().toLowerCase()
-    if (!addr) return true
-    if (addr.startsWith('169.254.') || addr.startsWith('::ffff:169.254.')) return true
+    const raw = String(ip || '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+    if (!raw) return true
+    let addr = raw
+    if (raw.startsWith('::ffff:')) {
+        const tail = raw.slice(7)
+        if (/^\d+\.\d+\.\d+\.\d+$/.test(tail)) {
+            addr = tail
+        } else {
+            const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail)
+            if (hexMatch) {
+                const hi = parseInt(hexMatch[1], 16)
+                const lo = parseInt(hexMatch[2], 16)
+                addr = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
+            }
+        }
+    }
+    if (addr.startsWith('169.254.') || /^fe[89ab]/i.test(raw)) return true
     if (process.env.ALLOW_PRIVATE_WEBHOOK === '1') return false
     if (net.isIPv4(addr)) {
         const [a, b] = addr.split('.').map(Number)
@@ -19,7 +33,6 @@ const isPrivateIp = (ip) => {
     }
     if (net.isIPv6(addr)) {
         if (addr === '::1' || addr === '::') return true
-        if (addr.startsWith('::ffff:')) return isPrivateIp(addr.slice(7))
         return /^(fc|fd|fe[89ab]|ff)/i.test(addr)
     }
     return true
@@ -115,12 +128,18 @@ class CookieMonitor {
     }
 
     scheduleNextCheck() {
+        if (this.timer) {
+            clearTimeout(this.timer)
+            this.timer = null
+        }
         if (!this.isRunning) return
 
         const config = store.getMonitorConfig()
         const intervalMs = config.interval * 60 * 1000
 
         this.timer = setTimeout(async () => {
+            this.timer = null
+            if (!this.isRunning) return
             await this.performCheck()
             this.scheduleNextCheck()
         }, intervalMs)
@@ -188,31 +207,50 @@ class CookieMonitor {
                 console.log(`[CookieMonitor] QQ Cookie 触发${reason}: ${cookie.note || cookie.id}`)
                 const refreshResult = await this.refreshTencentCookie(cookie, { reason })
                 if (refreshResult.success) {
-                    const latest = store.getCookie(cookie.id) || cookie
-                    result = await validateCookie(latest.platform, latest.cookie)
+                    const latest = store.getCookie(cookie.id)
+                    if (!latest) return { valid: false, changed: false }
+                    const checkedCookieValue = latest.cookie
+                    result = await validateCookie(latest.platform, checkedCookieValue)
+                    const currentAfterValidate = store.getCookie(cookie.id)
+                    if (!currentAfterValidate || currentAfterValidate.cookie !== checkedCookieValue) {
+                        return { valid: currentAfterValidate?.isValid ?? false, changed: false }
+                    }
                     nowValid = result.valid
                     nowCanPlayVip = result.userInfo?.canPlayVip
+                    const suppressNotifications = isFmPriorityCookie(currentAfterValidate)
+                    if (!suppressNotifications && wasValid === true && nowValid === false) {
+                        await this.handleCookieInvalid(currentAfterValidate, result.error)
+                    }
+                    if (!suppressNotifications && nowValid && nowCanPlayVip === false) {
+                        if (wasCanPlayVip === true) await this.handleVipLost(currentAfterValidate)
+                        else if (wasCanPlayVip === undefined) await this.handleVipUnavailable(currentAfterValidate)
+                    }
                     await store.updateCookie(cookie.id, {
                         isValid: nowValid,
                         validatedAt: Date.now(),
                         userInfo: result.userInfo,
                         validationError: result.error
-                    }, 'monitor', true, { trusted: true })
+                    }, 'monitor', true, { trusted: true, expectedCookie: checkedCookieValue })
                     return { valid: nowValid, changed: wasValid !== nowValid, refreshed: true }
                 }
             }
 
-            const suppressNotifications = isFmPriorityCookie(cookie)
+            const currentAfterValidate = store.getCookie(cookie.id)
+            if (!currentAfterValidate || currentAfterValidate.cookie !== cookie.cookie) {
+                return { valid: currentAfterValidate?.isValid ?? false, changed: false }
+            }
+
+            const suppressNotifications = isFmPriorityCookie(currentAfterValidate)
             if (!suppressNotifications && wasValid === true && nowValid === false) {
-                await this.handleCookieInvalid(cookie, result.error)
+                await this.handleCookieInvalid(currentAfterValidate, result.error)
             }
 
             if (!suppressNotifications && nowValid && nowCanPlayVip === false) {
-                console.log(`[CookieMonitor] 检测到无法播放VIP: ${cookie.note || cookie.id}, wasCanPlayVip: ${wasCanPlayVip}, nowCanPlayVip: ${nowCanPlayVip}`)
+                console.log(`[CookieMonitor] 检测到无法播放VIP: ${currentAfterValidate.note || currentAfterValidate.id}, wasCanPlayVip: ${wasCanPlayVip}, nowCanPlayVip: ${nowCanPlayVip}`)
                 if (wasCanPlayVip === true) {
-                    await this.handleVipLost(cookie)
-                } else {
-                    await this.handleVipUnavailable(cookie)
+                    await this.handleVipLost(currentAfterValidate)
+                } else if (wasCanPlayVip === undefined) {
+                    await this.handleVipUnavailable(currentAfterValidate)
                 }
             }
 
@@ -221,7 +259,7 @@ class CookieMonitor {
                 validatedAt: Date.now(),
                 userInfo: result.userInfo,
                 validationError: result.error
-            }, 'monitor', true, { trusted: true })
+            }, 'monitor', true, { trusted: true, expectedCookie: cookie.cookie })
 
             return { valid: nowValid, changed: wasValid !== nowValid }
         } catch (error) {

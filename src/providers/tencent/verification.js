@@ -3,6 +3,7 @@ import puppeteer from 'puppeteer-core'
 
 const sessions = new Map()
 let browserPromise
+let pendingStarts = 0
 let shutdownHookRegistered = false
 
 const registerShutdownHook = () => {
@@ -44,17 +45,20 @@ const getBrowser = () => {
     return browserPromise
 }
 
-export const closeTencentVerification = async (id) => {
+const closeSessionOnly = async (id) => {
     const session = sessions.get(id)
     if (!session) return
     sessions.delete(id)
     clearTimeout(session.timer)
     await Promise.resolve(session.context.close()).catch(() => {})
+}
+
+const closeBrowserIfIdle = async () => {
     const pending = browserPromise
-    if (sessions.size === 0 && pending) {
+    if (sessions.size === 0 && pendingStarts === 0 && pending) {
         try {
             const browser = await pending
-            if (sessions.size === 0 && browserPromise === pending) {
+            if (sessions.size === 0 && pendingStarts === 0 && browserPromise === pending) {
                 browserPromise = null
                 await Promise.resolve(browser.close()).catch(() => {})
             }
@@ -64,38 +68,42 @@ export const closeTencentVerification = async (id) => {
     }
 }
 
+export const closeTencentVerification = async (id) => {
+    await closeSessionOnly(id)
+    await closeBrowserIfIdle()
+}
+
 export const startTencentVerification = async (id, cookie, validUrl) => {
     const target = new URL(validUrl)
     if (target.protocol !== 'https:' || target.hostname !== 'c.y.qq.com') throw new Error('验证地址无效')
-    await closeTencentVerification(id)
-    const browser = await getBrowser()
-    const context = await browser.createBrowserContext()
+    pendingStarts += 1
     try {
-        const cookies = cookie.split(';').flatMap(item => {
-            const separator = item.indexOf('=')
-            if (separator < 1) return []
-            const name = item.slice(0, separator).trim()
-            return /^[\w-]+$/.test(name) ? [{ name, value: item.slice(separator + 1).trim(), domain: '.qq.com', path: '/', secure: true }] : []
-        })
-        if (!cookies.length) throw new Error('QQ 音乐 Cookie 为空')
-        await context.setCookie(...cookies)
-        const page = await context.newPage()
-        await page.setViewport({ width: 400, height: 720, deviceScaleFactor: 1 })
-        await page.goto(validUrl, { waitUntil: 'domcontentloaded', timeout: 20000 })
-        const timer = setTimeout(() => { closeTencentVerification(id).catch(() => {}) }, 5 * 60 * 1000)
-        timer.unref?.()
-        sessions.set(id, { context, page, timer })
-    } catch (error) {
-        await Promise.resolve(context.close()).catch(() => {})
-        if (sessions.size === 0 && browserPromise) {
-            const pending = browserPromise
-            browserPromise = null
-            try {
-                const current = await pending
-                if (sessions.size === 0) await Promise.resolve(current.close()).catch(() => {})
-            } catch {}
+        await closeSessionOnly(id)
+        const browser = await getBrowser()
+        const context = await browser.createBrowserContext()
+        try {
+            const cookies = cookie.split(';').flatMap(item => {
+                const separator = item.indexOf('=')
+                if (separator < 1) return []
+                const name = item.slice(0, separator).trim()
+                return /^[\w-]+$/.test(name) ? [{ name, value: item.slice(separator + 1).trim(), domain: '.qq.com', path: '/', secure: true }] : []
+            })
+            if (!cookies.length) throw new Error('QQ 音乐 Cookie 为空')
+            await context.setCookie(...cookies)
+            const page = await context.newPage()
+            await page.setViewport({ width: 400, height: 720, deviceScaleFactor: 1 })
+            await page.goto(validUrl, { waitUntil: 'domcontentloaded', timeout: 20000 })
+            await closeSessionOnly(id)
+            const timer = setTimeout(() => { if (sessions.get(id)?.timer === timer) closeTencentVerification(id).catch(() => {}) }, 5 * 60 * 1000)
+            timer.unref?.()
+            sessions.set(id, { context, page, timer })
+        } catch (error) {
+            await Promise.resolve(context.close()).catch(() => {})
+            throw error
         }
-        throw error
+    } finally {
+        pendingStarts = Math.max(0, pendingStarts - 1)
+        await closeBrowserIfIdle()
     }
 }
 

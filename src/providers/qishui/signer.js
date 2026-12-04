@@ -88,6 +88,9 @@ const startAssetServer = async () => {
             const address = server.address()
             resolve({ server, url: `http://127.0.0.1:${address.port}/security_host.html` })
         })
+    }).catch((err) => {
+        assetServerPromise = null
+        throw err
     })
     return assetServerPromise
 }
@@ -223,7 +226,9 @@ export const requestQishuiSession = async (sessionKey, request) => {
     const { page, context } = await getPage(sessionKey)
     const target = new URL(String(request?.url || ''))
     const allowedHosts = new Set(['api.qishui.com', 'auth.zijieapi.com', 'bff-pc.qishui.com'])
-    if (!allowedHosts.has(target.hostname)) throw new Error('汽水验证请求目标不受支持')
+    if (target.protocol !== 'https:' || target.port || target.username || target.password || !allowedHosts.has(target.hostname)) {
+        throw new Error('汽水验证请求目标不受支持')
+    }
     const response = await page.evaluate(async value => window.__qishuiRequest(value), {
         method: String(request?.method || 'GET').toUpperCase(),
         url: target.toString(),

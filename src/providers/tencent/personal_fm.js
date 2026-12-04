@@ -64,13 +64,18 @@ export const get_personal_fm = async (id = '', cookie = '') => {
         { data: JSON.stringify(data) },
         'https://u.y.qq.com/cgi-bin/musicu.fcg',
     )
-    const result = await (await fetch(url, {
+    const response = await fetch(url, {
         headers: {
             Referer: 'https://y.qq.com/',
             'User-Agent': 'Mozilla/5.0',
             Cookie: cookie,
         },
-    })).json()
+        signal: AbortSignal.timeout(15_000),
+    })
+    if (!response.ok) {
+        throw new Error(`QQ 音乐漫游请求失败: HTTP ${response.status}`)
+    }
+    const result = await response.json()
 
     const code = result?.radio?.code
     if (code === 1000 || code === 104401 || code === 104400) {

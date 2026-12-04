@@ -175,7 +175,7 @@ export const checkNeteaseQrSession = async (key) => {
             if (code === 803) {
                 const cookieFromBody = typeof body?.cookie === 'string' ? body.cookie : ''
                 const cookie = cookieFromBody || cookies.join('; ') || ''
-                if (!cookie || (!cookie.includes('MUSIC_U') && !cookie.includes('MUSIC_A'))) {
+                if (!cookie || !/(?:^|;\s*)MUSIC_U=[^;\s]+/.test(cookie)) {
                     // 成功码但没 cookie：保持 scanned，让前端继续提示确认/重试
                     session.phase = 'scanned'
                     return {

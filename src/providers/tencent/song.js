@@ -194,11 +194,19 @@ const fetchVkeyUrl = async (songmid, mediaMid, typeObj, uin, authst, cookie, ver
     }
 
     if (config.OVERSEAS) {
-        params.format = 'jsonp'
+        const anonData = {
+            ...reqData,
+            req_0: {
+                ...reqData.req_0,
+                param: { ...reqData.req_0.param, uin: '0', loginflag: 0 },
+            },
+            comm: { ...reqData.comm, uin: '0', authst: '' },
+        }
+        const anonParams = { ...params, loginUin: '0', data: JSON.stringify(anonData), format: 'jsonp' }
         const callback_function_name = 'callback'
         const callback_name = 'callback'
         const parse_function = 'qq_get_url_from_json'
-        const url = changeUrlQuery(params, 'https://u.y.qq.com/cgi-bin/musicu.fcg')
+        const url = changeUrlQuery(anonParams, 'https://u.y.qq.com/cgi-bin/musicu.fcg')
         return { overseas: true, url: '@' + parse_function + '@' + callback_name + '@' + callback_function_name + '@' + url }
     }
 
@@ -270,14 +278,15 @@ export const get_song_url = async (id, cookie = '', options = {}) => {
     const requested = (options.quality || '128').toLowerCase()
     const levels = options.strictQuality ? buildFallbackLevels(requested).slice(0, 1) : buildFallbackLevels(requested)
 
-    // 批量时保持旧行为（海外 JSONP 或多 id）
-    if (config.OVERSEAS || ids.length > 1) {
+    // 仅在海外模式返回匿名 JSONP，绝不将服务端 uin/authst 写入客户端响应
+    if (config.OVERSEAS) {
+        const batchIds = ids.slice(0, 20)
         const typeObj = resolveQuality(requested)
-        const mediaMids = await Promise.all(ids.map(async (mid) => {
+        const mediaMids = await Promise.all(batchIds.map(async (mid) => {
             const file = await get_track_file(mid)
             return file?.media_mid || mid
         }))
-        const filename = ids.map((mid, i) => `${typeObj.s}${mid}${mediaMids[i]}${typeObj.e}`)
+        const filename = batchIds.map((mid, i) => `${typeObj.s}${mid}${mediaMids[i]}${typeObj.e}`)
         const guid = (Math.random() * 10000000).toFixed(0)
         const data = {
             req_0: {
@@ -286,19 +295,19 @@ export const get_song_url = async (id, cookie = '', options = {}) => {
                 param: {
                     filename,
                     guid,
-                    songmid: ids,
-                    songtype: new Array(ids.length).fill(0),
-                    uin,
-                    loginflag: 1,
+                    songmid: batchIds,
+                    songtype: new Array(batchIds.length).fill(0),
+                    uin: '0',
+                    loginflag: 0,
                     platform: '20',
                 },
             },
-            comm: { uin, format: 'json', ct: 19, cv: 0, authst },
+            comm: { uin: '0', format: 'json', ct: 19, cv: 0, authst: '' },
         }
         const params = {
             '-': 'getplaysongvkey',
             g_tk: 5381,
-            loginUin: uin,
+            loginUin: '0',
             hostUin: 0,
             format: 'jsonp',
             inCharset: 'utf8',

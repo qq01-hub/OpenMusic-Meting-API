@@ -22,7 +22,7 @@ const handle = async (type, id, cookie = '', options = {}) => {
             result = await get_song_url(id, cookie, options)
             break
         case 'pic':
-            result = (await get_song_info(id, cookie))[0].pic
+            result = (await get_song_info(id, cookie))?.[0]?.pic || ''
             break
         case 'song':
             result = await get_song_info(id, cookie)

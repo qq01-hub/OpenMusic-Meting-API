@@ -10,11 +10,13 @@ import { get_song_url, getTencentVerification } from '../providers/tencent/song.
 import { startTencentVerification, getTencentVerificationFrame, sendTencentVerificationPointer, closeTencentVerification } from '../providers/tencent/verification.js'
 import { createKugouQrSession, checkKugouQrSession } from '../providers/kugou/qr_login.js'
 import Providers from '../providers/index.js'
-import { get_url } from '../util.js'
+import { format as lyricFormat, get_url } from '../util.js'
 import { wrapQishuiPlayPayload } from '../providers/qishui/audio.js'
 import { parseNeteasePagination } from '../service/netease-pagination.js'
 import { musicFailure } from '../service/music-errors.js'
 import { getStructuredLyrics } from '../service/structured-lyrics.js'
+import { resolveQishuiSignerUrl } from '../service/qishui-signer-config.js'
+import { isValidQuality, getQualityName } from '../quality.js'
 
 /**
  * 汽水二次验证 iframe 专用鉴权。
@@ -49,7 +51,7 @@ const formatCookieForDisplay = (cookie) => {
     const legacyContribution = String(cookie.note || '').startsWith('contribution:')
     const providerName = String(cookie.providerName || cookie.createdBy || '').trim()
     const note = legacyContribution ? `首页共享 · ${providerName || '匿名用户'}` : cookie.note
-    let cookiePreview = cookie.cookie
+    let cookiePreview = String(cookie?.cookie || '')
     if (cookiePreview.length > 50) {
         cookiePreview = cookiePreview.substring(0, 50) + '...'
     }
@@ -98,6 +100,9 @@ export const adminRoutes = (app) => {
     })
 
     app.post('/admin/logout', authMiddleware, async (c) => {
+        if (c.get('isApiToken')) {
+            return c.json({ success: false, error: 'API Token 不支持该操作' }, 403)
+        }
         const username = c.get('username')
         if (username) {
             await store.logoutUser(username)
@@ -257,7 +262,7 @@ export const adminRoutes = (app) => {
         const result = await store.addCookie(platform, cookie, note, username, skipValidation)
         
         if (result.success) {
-            return c.json(result)
+            return c.json({ ...result, data: formatCookieForDisplay(result.data) })
         } else {
             return c.json(result, 400)
         }
@@ -276,7 +281,7 @@ export const adminRoutes = (app) => {
         const result = await store.updateCookie(id, updates, username, skipValidation)
         
         if (result.success) {
-            return c.json(result)
+            return c.json({ ...result, data: formatCookieForDisplay(result.data) })
         } else {
             return c.json(result, 400)
         }
@@ -436,11 +441,15 @@ export const adminRoutes = (app) => {
         const type = String(c.req.query('type') || '').trim().toLowerCase()
         const id = String(c.req.query('id') || '').trim()
         const format = String(c.req.query('format') || '').trim().toLowerCase()
+        const quality = c.req.query('quality')
         const cookie = String(c.req.header('X-OpenMusic-Cookie') || '').trim()
         const providers = new Providers()
         const provider = providers.get(server)
         if (!provider || !provider.support_type.includes(type)) {
             return c.json({ success: false, error: '房间私有接口参数无效', code: 'INVALID_MUSIC_REQUEST' }, 400)
+        }
+        if (quality && !isValidQuality(server, quality)) {
+            return c.json({ success: false, error: '音质参数不合法', code: 'INVALID_QUALITY' }, 400)
         }
         if (!cookie) return c.json({ success: false, error: '房间音源登录凭证为空', code: 'MUSIC_COOKIE_REQUIRED' }, 400)
         if (type === 'lrc' && format === 'json' && !/^[a-z0-9_-]{1,256}$/i.test(id)) {
@@ -451,10 +460,11 @@ export const adminRoutes = (app) => {
         if (pagination === null) {
             return c.json({ success: false, error: '分页参数不合法：limit 为 1-100，page 从 1 开始，offset 从 0 开始', code: 'INVALID_PAGINATION' }, 400)
         }
+        const signerUrl = server === 'qishui' ? resolveQishuiSignerUrl(store.getQishuiSignerUrl()) : ''
         try {
             let data
             try {
-                data = await provider.handle(type, id, cookie, { quality: c.req.query('quality'), ...pagination })
+                data = await provider.handle(type, id, cookie, { quality, signerUrl, ...pagination })
             } catch (error) {
                 if (type === 'lrc' && format === 'json' && ['netease', 'tencent', 'kugou'].includes(server)) {
                     console.warn(`[Lyrics] ${server} scoped ordinary lyric unavailable, trying word timing`)
@@ -462,8 +472,15 @@ export const adminRoutes = (app) => {
                 }
                 throw error
             }
+            if (type === 'pic') {
+                const picUrl = typeof data === 'string' ? data : (data?.url || '')
+                return picUrl ? c.redirect(picUrl) : c.json({ success: false, error: '未获取到封面' }, 404)
+            }
             if (type === 'lrc' && format === 'json') {
                 return c.json(await getStructuredLyrics(server, id, cookie, data))
+            }
+            if (type === 'lrc') {
+                return c.text(lyricFormat(data?.lyric ?? data, data?.tlyric || ''))
             }
             if (server === 'qishui' && type === 'url' && data?.url && data?.auth) {
                 data = wrapQishuiPlayPayload(c, data)
@@ -482,7 +499,12 @@ export const adminRoutes = (app) => {
                 return c.json({ success: false, code: verification ? 'MUSIC_VERIFICATION_REQUIRED' : 'MUSIC_URL_UNAVAILABLE', error: verification ? '音乐账号需要完成官方验证' : 'no url' }, verification ? 422 : 403)
             }
             if (type === 'url' && data && typeof data === 'object') {
-                return c.json({ ...data, loudness: data.loudness || null })
+                return c.json({
+                    url: data.url || '',
+                    quality: getQualityName(data.quality || c.req.query('quality') || 'standard', server),
+                    duration: data.duration,
+                    loudness: data.loudness || null,
+                })
             }
             return c.json(data)
         } catch (error) {
@@ -505,9 +527,10 @@ export const adminRoutes = (app) => {
         if (!provider?.support_type?.includes('fm')) {
             return c.json({ success: false, error: '该平台暂不支持漫游', code: 'FM_NOT_SUPPORTED' }, 400)
         }
+        const signerUrl = platform === 'qishui' ? resolveQishuiSignerUrl(store.getQishuiSignerUrl()) : ''
         try {
             for (let batch = 0; batch < (platform === 'qishui' ? 3 : 1); batch += 1) {
-                const data = await provider.handle('fm', mode, cookie)
+                const data = await provider.handle('fm', mode, cookie, signerUrl ? { signerUrl } : undefined)
                 if (platform !== 'qishui') return c.json({ success: true, data: Array.isArray(data) ? data : [] })
                 if (!Array.isArray(data) || !data.length) continue
                 const candidates = [...data]
@@ -529,7 +552,7 @@ export const adminRoutes = (app) => {
         return c.json({ success: true, data: store.getApiLogs(limit, offset) })
     })
 
-    app.post('/admin/contribute', authMiddleware, async (c) => {
+    app.post('/admin/contribute', authMiddleware, adminMiddleware, async (c) => {
         const body = await c.req.json()
         const platform = String(body.platform || '').trim().toLowerCase()
         const cookie = String(body.cookie || '').trim()
@@ -570,7 +593,7 @@ export const adminRoutes = (app) => {
         })
     })
 
-    app.post('/admin/contributions/revoke', authMiddleware, async (c) => {
+    app.post('/admin/contributions/revoke', authMiddleware, adminMiddleware, async (c) => {
         const body = await c.req.json()
         const token = String(body.revokeToken || '').trim()
         if (!/^[A-Za-z0-9_-]{16,64}$/.test(token)) {
@@ -585,7 +608,7 @@ export const adminRoutes = (app) => {
         return c.json(result, result.success ? 200 : 400)
     })
 
-    app.get('/admin/contributions', authMiddleware, async (c) => {
+    app.get('/admin/contributions', authMiddleware, adminMiddleware, async (c) => {
         const limit = Math.max(1, Math.min(100, Number(c.req.query('limit')) || 20))
         const data = store.getCookies()
             .filter(cookie => (
@@ -846,12 +869,14 @@ export const adminRoutes = (app) => {
     })
 
     app.get('/admin/2fa/status', authMiddleware, async (c) => {
+        if (c.get('isApiToken')) return c.json({ success: false, error: 'API Token 不支持该操作' }, 403)
         const username = c.get('username')
         const status = store.get2FAStatus(username)
         return c.json({ success: true, data: status })
     })
 
     app.post('/admin/2fa/setup', authMiddleware, async (c) => {
+        if (c.get('isApiToken')) return c.json({ success: false, error: 'API Token 不支持该操作' }, 403)
         const username = c.get('username')
         const result = store.setup2FA(username)
         if (result.success) {
@@ -862,6 +887,7 @@ export const adminRoutes = (app) => {
     })
 
     app.post('/admin/2fa/enable', authMiddleware, async (c) => {
+        if (c.get('isApiToken')) return c.json({ success: false, error: 'API Token 不支持该操作' }, 403)
         const body = await c.req.json()
         const { code } = body
         const username = c.get('username')
@@ -879,6 +905,7 @@ export const adminRoutes = (app) => {
     })
 
     app.post('/admin/2fa/disable', authMiddleware, async (c) => {
+        if (c.get('isApiToken')) return c.json({ success: false, error: 'API Token 不支持该操作' }, 403)
         const body = await c.req.json()
         const { password } = body
         const username = c.get('username')

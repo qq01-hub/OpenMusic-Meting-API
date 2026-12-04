@@ -89,6 +89,14 @@ export const adminMiddleware = async (c, next) => {
     const isApiToken = c.get('isApiToken')
     
     if (isApiToken) {
+        const tokenData = c.get('tokenData')
+        if (tokenData?.permissions !== undefined && !Array.isArray(tokenData.permissions)) {
+            return c.json({ success: false, error: 'API Token 权限配置无效' }, 403)
+        }
+        const perms = Array.isArray(tokenData?.permissions) ? tokenData.permissions : []
+        if (perms.length > 0 && !perms.includes('admin') && !perms.includes('*')) {
+            return c.json({ success: false, error: 'API Token 权限不足' }, 403)
+        }
         return await next()
     }
     

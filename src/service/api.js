@@ -55,7 +55,7 @@ export default async (ctx) => {
     const query = ctx.req.query()
     const server = query.server || 'netease'
     const type = query.type || 'playlist'
-    const id = query.id || '6907557348'
+    const id = query.id || (type === 'playlist' ? '6907557348' : '')
     const quality = query.quality?.toLowerCase()
     const wantRedirect = query.redirect === '1' || query.redirect === 'true'
     const explicitCookie = String(ctx.req.header('X-OpenMusic-Cookie') || '').trim()
@@ -440,7 +440,8 @@ export default async (ctx) => {
         if (server === 'tencent' && storedCookie) await store.recordCookieUrlSuccess(storedCookie.id)
 
         const loudnessServiceUrl = resolveLoudnessServiceUrl(store.getLoudnessServiceUrl(), config.LOUDNESS_SERVICE_URL)
-        if (shouldFetchAuxiliaryLoudness(loudnessServiceUrl, wantRedirect)) {
+        const isProtectedQishuiAudio = server === 'qishui' && /\/audio\/qishui(?:\?|$)/i.test(url)
+        if (!payload.loudness && !isProtectedQishuiAudio && shouldFetchAuxiliaryLoudness(loudnessServiceUrl, wantRedirect)) {
             let loudnessAudioUrl = url
             if (needsStandardLoudnessUrl(quality)) {
                 try {
@@ -463,7 +464,7 @@ export default async (ctx) => {
             const auxiliaryLoudness = await fetchAuxiliaryLoudness({
                 serviceUrl: loudnessServiceUrl,
                 audioUrl: loudnessAudioUrl,
-                songId: id,
+                songId: `${server}:${id}`,
             })
             if (auxiliaryLoudness) payload.loudness = auxiliaryLoudness
         }
@@ -486,7 +487,11 @@ export default async (ctx) => {
     }
 
     if (type === 'pic') {
-        return ctx.redirect(data)
+        const picUrl = typeof data === 'string' ? data : (data?.url || '')
+        if (!picUrl) {
+            return ctx.json({ error: '封面地址为空' }, 404)
+        }
+        return ctx.redirect(picUrl)
     }
 
     if (type === 'lrc') {
@@ -497,6 +502,7 @@ export default async (ctx) => {
 
     return ctx.json(data.map(x => {
         for (let i of ['url', 'pic', 'lrc']) {
+            if (x[i] === undefined || x[i] === null) continue
             const _ = String(x[i])
             if (!_.startsWith('@') && !_.startsWith('http') && _.length > 0) {
                 const qualityParam = i === 'url' && quality ? `&quality=${quality}` : ''

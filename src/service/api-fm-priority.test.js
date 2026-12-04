@@ -115,7 +115,7 @@ describe('FM account selection', () => {
         })
 
         const [song] = await api(context({ type: 'fm' }))
-        expect(handle).toHaveBeenLastCalledWith('fm', '6907557348', 'FM_COOKIE', expect.any(Object))
+        expect(handle).toHaveBeenLastCalledWith('fm', '', 'FM_COOKIE', expect.any(Object))
         const query = Object.fromEntries(new URL(song.url).searchParams)
         expect(query).toMatchObject({ type: 'url', id: 'roaming-song', fm: '1' })
         expect((await api(context({ ...query, redirect: '1' }))).url).toBe('https://example.com/song.mp3')
@@ -175,7 +175,7 @@ describe('FM account selection', () => {
         const [song] = await api(context('fm'))
         expect(song.url).toContain('id=song-id')
         expect(song.url).toContain('fm=1')
-        expect(handle).toHaveBeenCalledWith('fm', '6907557348', 'FM_COOKIE', expect.any(Object))
+        expect(handle).toHaveBeenCalledWith('fm', '', 'FM_COOKIE', expect.any(Object))
         expect(await api(context('url', 'song-id'))).toEqual({ success: false, error: 'no url', code: 'MUSIC_URL_UNAVAILABLE' })
         await api(context('fm'))
 
@@ -183,7 +183,7 @@ describe('FM account selection', () => {
         expect(svipCookie.isValid).toBe(true)
         expect(recordFailure).toHaveBeenCalledWith('svip', 'song-id', false)
         expect(handle).toHaveBeenCalledWith('url', 'song-id', 'SVIP_COOKIE', expect.any(Object))
-        expect(handle).toHaveBeenLastCalledWith('fm', '6907557348', 'FM_COOKIE', expect.any(Object))
+        expect(handle).toHaveBeenLastCalledWith('fm', '', 'FM_COOKIE', expect.any(Object))
     })
 
     it('tries the FM account first, then another eligible account after no URL', async () => {

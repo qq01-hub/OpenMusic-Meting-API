@@ -130,6 +130,7 @@ const probeTencentSession = async (cookieString, uin, authst) => {
                 'User-Agent': 'Mozilla/5.0',
                 Cookie: cookieString,
             },
+            signal: AbortSignal.timeout(15_000),
         })
         const probeResult = await probeRes.json()
         const code = probeResult?.radio?.code
@@ -297,6 +298,7 @@ export const validateTencentCookie = async (cookieString) => {
 
         const url = changeUrlQuery(data, 'https://u.y.qq.com/cgi-bin/musicu.fcg')
         const res = await fetch(url, {
+            signal: AbortSignal.timeout(15_000),
             headers: {
                 Referer: 'https://y.qq.com/',
                 'User-Agent': 'Mozilla/5.0',

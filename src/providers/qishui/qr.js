@@ -262,36 +262,41 @@ const requestPassport = async (session, method, pathname, params = {}, bodyValue
 export const createQishuiQr = async () => {
     cleanupSessions()
     const session = createSession()
-    const { payload } = await requestPassport(session, 'GET', '/passport/web/get_qrcode/', {
-        passport_jssdk_version: '2.4.13',
-        passport_jssdk_type: 'normal',
-        is_from_ttaccountsdk: '1',
-        aid: AID,
-        next: API_BASE,
-        need_logo: 'false',
-        need_short_url: 'false',
-        is_new_login: '1',
-    })
-    const data = payload?.data || {}
-    const token = text(data.token)
-    const indexUrl = text(data.qrcode_index_url)
-    const scanUrl = officialScanUrl(indexUrl)
-    if (payload?.message !== 'success' || Number(data.error_code) !== 0 || !token) {
-        throw qrError(text(data.description || payload?.message) || '汽水二维码生成失败', 'QISHUI_QR_CREATE_FAILED')
-    }
-    // 当前 qrcode_index_url 直接访问会返回 404，汽水 PC 登录流程需要
-    // 通过 light/invoke/scan_login 入口跳转到有效的扫码确认页。
-    const qrimg = await QRCode.toDataURL(scanUrl, { errorCorrectionLevel: 'M', margin: 2, width: 360 })
-    sessions.set(token, session)
-    scheduleSessionCleanup(token, session)
-    return {
-        platform: 'qishui',
-        key: token,
-        token,
-        qrimg,
-        qrurl: scanUrl,
-        expireTime: Number(data.expire_time || 0),
-        message: '请使用已登录的汽水音乐 App 扫码确认登录',
+    try {
+        const { payload } = await requestPassport(session, 'GET', '/passport/web/get_qrcode/', {
+            passport_jssdk_version: '2.4.13',
+            passport_jssdk_type: 'normal',
+            is_from_ttaccountsdk: '1',
+            aid: AID,
+            next: API_BASE,
+            need_logo: 'false',
+            need_short_url: 'false',
+            is_new_login: '1',
+        })
+        const data = payload?.data || {}
+        const token = text(data.token)
+        const indexUrl = text(data.qrcode_index_url)
+        if (payload?.message !== 'success' || Number(data.error_code) !== 0 || !token) {
+            throw qrError(text(data.description || payload?.message) || '汽水二维码生成失败', 'QISHUI_QR_CREATE_FAILED')
+        }
+        const scanUrl = officialScanUrl(indexUrl)
+        // 当前 qrcode_index_url 直接访问会返回 404，汽水 PC 登录流程需要
+        // 通过 light/invoke/scan_login 入口跳转到有效的扫码确认页。
+        const qrimg = await QRCode.toDataURL(scanUrl, { errorCorrectionLevel: 'M', margin: 2, width: 360 })
+        sessions.set(token, session)
+        scheduleSessionCleanup(token, session)
+        return {
+            platform: 'qishui',
+            key: token,
+            token,
+            qrimg,
+            qrurl: scanUrl,
+            expireTime: Number(data.expire_time || 0),
+            message: '请使用已登录的汽水音乐 App 扫码确认登录',
+        }
+    } catch (error) {
+        await closeQishuiSignerSession(session.sessionKey).catch(() => {})
+        throw error
     }
 }
 

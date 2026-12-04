@@ -119,19 +119,37 @@ const safeEqualString = (left, right) => {
 }
 
 const isPrivateOrMetadataHost = (hostname) => {
-    const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+    const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
     if (!host) return true
-    if (host === 'localhost' || host.endsWith('.localhost') || host === 'metadata.google.internal' || host === 'metadata.goog') return true
-    if (/^169\.254\./.test(host)) return true
+    if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal') || host === 'metadata.google.internal' || host === 'metadata.goog') return true
+    // 将 ::ffff:xxxx:xxxx 或 ::ffff:a.b.c.d 还原为 IPv4 点分十进制
+    let ipv4Mapped = ''
+    if (host.startsWith('::ffff:')) {
+        const tail = host.slice(7)
+        if (/^\d+\.\d+\.\d+\.\d+$/.test(tail)) {
+            ipv4Mapped = tail
+        } else {
+            const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail)
+            if (hexMatch) {
+                const hi = parseInt(hexMatch[1], 16)
+                const lo = parseInt(hexMatch[2], 16)
+                ipv4Mapped = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
+            }
+        }
+    }
+    const target = ipv4Mapped || host
+    const isIpv6Literal = host.includes(':') && !ipv4Mapped
+    if (/^169\.254\./.test(target) || (isIpv6Literal && (/^fe[89ab][0-9a-f]?:/i.test(host) || host === 'fd00:ec2::254'))) return true
     if (globalThis?.process?.env?.ALLOW_PRIVATE_WEBHOOK === '1') return false
-    if (/^(127\.|10\.|0\.)/.test(host)) return true
-    if (/^192\.168\./.test(host)) return true
-    const match172 = /^172\.(\d{1,3})\./.exec(host)
+    if (/^(127\.|10\.|0\.)/.test(target)) return true
+    if (/^192\.168\./.test(target)) return true
+    const match172 = /^172\.(\d{1,3})\./.exec(target)
     if (match172 && Number(match172[1]) >= 16 && Number(match172[1]) <= 31) return true
-    const match100 = /^100\.(\d{1,3})\./.exec(host)
+    const match100 = /^100\.(\d{1,3})\./.exec(target)
     if (match100 && Number(match100[1]) >= 64 && Number(match100[1]) <= 127) return true
-    if (host === '::1' || host === '::' || /^(fc|fd|fe[89ab])/i.test(host) || host.startsWith('::ffff:127.') || host.startsWith('::ffff:10.') || host.startsWith('::ffff:192.168.') || host.startsWith('::ffff:169.254.')) return true
-    return false
+    if (/^(22[4-9]|23\d|24\d|25[0-5])\./.test(target)) return true
+    if (isIpv6Literal && (host === '::1' || host === '::' || /^f[cd][0-9a-f]{2}:/i.test(host) || /^ff[0-9a-f]{2}:/i.test(host) || /^2002:/i.test(host) || /^64:ff9b:/i.test(host))) return true
+    return Boolean(ipv4Mapped && isPrivateOrMetadataHost(ipv4Mapped))
 }
 
 const isCookieAvailable = (cookie) => cookie.isActive !== false && cookie.isValid !== false
@@ -319,20 +337,21 @@ class DataStore {
         if (this.initialized) return
         
         if (isServerRuntime && runtime === 'node') {
+            const dataDir = this.getDataDir()
+            if (!fs.existsSync(dataDir)) {
+                fs.mkdirSync(dataDir, { recursive: true })
+            }
+            this.initCookieEncryptionKey()
             try {
-                const dataDir = this.getDataDir()
-                if (!fs.existsSync(dataDir)) {
-                    fs.mkdirSync(dataDir, { recursive: true })
-                }
-                this.initCookieEncryptionKey()
                 await this.loadFromFile()
                 this.registerExitHooks()
             } catch (e) {
                 console.log('DataStore init:', e.message)
             }
         }
-        
-        if (this.users.size === 0 && !this.usersLoadFailed) {
+
+        const usersFileExists = isServerRuntime && runtime === 'node' && fs.existsSync(path.join(this.getDataDir(), USERS_FILE))
+        if (this.users.size === 0 && !this.usersLoadFailed && !usersFileExists) {
             const username = String(config.ADMIN_USERNAME || 'admin').trim() || 'admin'
             const password = String(config.ADMIN_PASSWORD || 'admin123')
             this.users.set(username, {
@@ -669,6 +688,9 @@ class DataStore {
     serializeModulePayload(moduleName) {
         switch (moduleName) {
             case 'cookies': {
+                if (runtime === 'node' && !this.cookieEncryptionKey) {
+                    throw new Error('缺少 Cookie 加密密钥，拒绝明文落盘')
+                }
                 const encrypted = {}
                 for (const [id, cookie] of this.cookies) {
                     encrypted[id] = {
@@ -745,10 +767,10 @@ class DataStore {
             this.flushTimer = null
             this.flushDueAt = 0
         }
-        if (this.flushPromise) {
+        while (this.flushPromise) {
             await this.flushPromise
-            if (this.dirtyModules.size === 0) return
         }
+        if (this.dirtyModules.size === 0) return
         const run = async () => {
             while (this.dirtyModules.size > 0) {
                 const batch = [...this.dirtyModules]
@@ -1168,9 +1190,12 @@ class DataStore {
             for (const [existingId, existingCookie] of this.cookies) {
                 const sameContribution = contributionKey && existingCookie.platform === platform && (
                     existingCookie.contributionKey === contributionKey
-                    || existingCookie.note === legacyNote
+                    || (legacyNote && existingCookie.note === legacyNote)
                 )
-                if (existingCookie.platform === platform && (existingCookie.note === note || sameContribution)) {
+                const matchesExisting = contributionKey
+                    ? sameContribution
+                    : (Boolean(note) && existingCookie.platform === platform && existingCookie.note === note)
+                if (matchesExisting) {
                     const updateResult = await this.updateCookie(existingId, {
                         cookie: cookieData,
                         note,
@@ -1235,27 +1260,32 @@ class DataStore {
         if (!cookie) {
             return { success: false, error: 'Cookie不存在' }
         }
+        const checkedCookieValue = cookie.cookie
 
-        const validation = await validateCookieOnline(cookie.platform, cookie.cookie)
+        const validation = await validateCookieOnline(cookie.platform, checkedCookieValue)
+        const latest = this.cookies.get(id)
+        if (!latest || latest.cookie !== checkedCookieValue) {
+            return { success: false, error: 'Cookie已在校验期间变更或删除' }
+        }
         
-        cookie.isValid = validation.valid
-        cookie.validatedAt = Date.now()
-        cookie.userInfo = validation.userInfo
-        cookie.validationError = validation.error
-        cookie.updatedAt = Date.now()
+        latest.isValid = validation.valid
+        latest.validatedAt = Date.now()
+        latest.userInfo = validation.userInfo
+        latest.validationError = validation.error
+        latest.updatedAt = Date.now()
         
-        this.cookies.set(id, cookie)
-        await this.addLog('cookie_verify', `验证${cookie.platform} Cookie: ${cookie.note || id} - ${validation.valid ? '有效' : '无效'}`, username)
+        this.cookies.set(id, latest)
+        await this.addLog('cookie_verify', `验证${latest.platform} Cookie: ${latest.note || id} - ${validation.valid ? '有效' : '无效'}`, username)
         await this.saveToFile(['cookies', 'logs'])
         
         return { 
             success: true, 
             data: {
-                id: cookie.id,
-                isValid: cookie.isValid,
-                validatedAt: cookie.validatedAt,
-                userInfo: cookie.userInfo,
-                validationError: cookie.validationError
+                id: latest.id,
+                isValid: latest.isValid,
+                validatedAt: latest.validatedAt,
+                userInfo: latest.userInfo,
+                validationError: latest.validationError
             }
         }
     }
@@ -1271,7 +1301,12 @@ class DataStore {
             if (allowedFields.has(key)) safeUpdates[key] = value
         }
 
-        if (safeUpdates.cookie) {
+        const beforeCookieValue = cookie.cookie
+        const hasCookieUpdate = Object.prototype.hasOwnProperty.call(safeUpdates, 'cookie')
+        if (hasCookieUpdate) {
+            if (typeof safeUpdates.cookie !== 'string' || !safeUpdates.cookie.trim()) {
+                return { success: false, error: 'Cookie 不能为空且必须为字符串' }
+            }
             const formatValidation = this.validateCookieFormat(cookie.platform, safeUpdates.cookie)
             if (!formatValidation.valid) {
                 return { success: false, error: formatValidation.error }
@@ -1294,15 +1329,24 @@ class DataStore {
             }
         }
 
+        const latest = this.cookies.get(id)
+        if (!latest) {
+            return { success: false, error: 'Cookie不存在' }
+        }
+        const expectedCookie = options?.expectedCookie !== undefined ? options.expectedCookie : beforeCookieValue
+        if (hasCookieUpdate && latest.cookie !== expectedCookie) {
+            return { success: false, error: 'Cookie已在校验期间被其他操作更新，请重试' }
+        }
+
         const updatedCookie = {
-            ...cookie,
+            ...latest,
             ...safeUpdates,
-            ...(safeUpdates.cookie && safeUpdates.cookie !== cookie.cookie ? { urlErrorCount: 0, lastFailedSongmid: '', tencentVerificationSongmid: '', tencentCooldownUntil: 0, fmErrorCount: 0, fmCooldownUntil: 0 } : {}),
+            ...(safeUpdates.cookie && safeUpdates.cookie !== latest.cookie ? { urlErrorCount: 0, lastFailedSongmid: '', tencentVerificationSongmid: '', tencentCooldownUntil: 0, fmErrorCount: 0, fmCooldownUntil: 0 } : {}),
             updatedAt: Date.now()
         }
         
         this.cookies.set(id, updatedCookie)
-        await this.addLog('cookie_update', `更新${cookie.platform} Cookie: ${cookie.note || id}`, username)
+        await this.addLog('cookie_update', `更新${latest.platform} Cookie: ${latest.note || id}`, username)
         await this.saveToFile(['cookies', 'logs'])
         
         return { success: true, data: updatedCookie }
@@ -1552,6 +1596,7 @@ class DataStore {
     }
 
     recordFailedLogin(username) {
+        if (!this.users.has(username)) return
         this.pruneSecurityMaps()
         const attempts = this.loginAttempts.get(username) || 0
         this.loginAttempts.set(username, attempts + 1)
@@ -1608,8 +1653,6 @@ class DataStore {
             user.password = this.hashPassword(password)
         }
 
-        this.clearFailedLogins(username)
-
         if (user.twoFactorEnabled) {
             if (passwordCheck.needsRehash) {
                 this.users.set(username, user)
@@ -1624,6 +1667,8 @@ class DataStore {
                 }
             }
         }
+
+        this.clearFailedLogins(username)
 
         const token = this.generateSessionToken()
         user.token = token
@@ -1690,6 +1735,9 @@ class DataStore {
         if (!user) {
             return { success: false, error: '用户不存在' }
         }
+        if (user.twoFactorEnabled) {
+            return { success: false, error: '双因素认证已启用，请先禁用后再重新配置' }
+        }
 
         const secret = generateSecret()
 
@@ -1713,6 +1761,9 @@ class DataStore {
         const user = this.users.get(username)
         if (!user) {
             return { success: false, error: '用户不存在' }
+        }
+        if (user.twoFactorEnabled) {
+            return { success: false, error: '双因素认证已启用' }
         }
 
         if (!user.twoFactorTempSecret) {
@@ -1744,10 +1795,15 @@ class DataStore {
         if (!user) {
             return { success: false, error: '用户不存在' }
         }
+        if (this.isAccountLocked(username)) {
+            return { success: false, error: `账户已锁定，请 ${this.getLockRemainingMinutes(username)} 分钟后再试` }
+        }
 
         if (!this.verifyPassword(password, user.password).valid) {
+            this.recordFailedLogin(username)
             return { success: false, error: '密码错误' }
         }
+        this.clearFailedLogins(username)
 
         user.twoFactorEnabled = false
         delete user.twoFactorSecret
@@ -2188,6 +2244,9 @@ class DataStore {
     }
 
     async createApiToken(name, permissions = [], operator = 'system') {
+        if (!Array.isArray(permissions)) {
+            throw new Error('permissions 必须为字符串数组')
+        }
         const id = this.generateId()
         const token = this.generateApiToken()
         

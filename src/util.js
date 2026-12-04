@@ -90,32 +90,73 @@ export const get_runtime = () => {
   return 'other'
 }
 
+const isValidHostHeader = (value) => {
+  if (!value || /[\s@/?#]/.test(value)) return false
+  try {
+    const parsed = new URL(`http://${value}`)
+    if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) return false
+    if (parsed.port) {
+      const portNum = Number(parsed.port)
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return false
+    }
+    return Boolean(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
 export const get_url = (ctx) => {
   const runtime = get_runtime()
   const rawPath = getPathFromURL(ctx.req.url.split('?')[0])
 
-  // 子路径反代（如 /meting）可选手动指定完整对外基址
-  const forwardedBase = String(
-    ctx.req.header('X-Forwarded-Host') || ctx.req.header('X-Forwarded-Url') || '',
-  ).trim().replace(/\/+$/, '')
-
+  const rawForwardedHost = String(ctx.req.header('X-Forwarded-Host') || '').split(',')[0].trim().replace(/\/+$/, '')
+  const rawForwardedUrl = String(ctx.req.header('X-Forwarded-Url') || '').split(',')[0].trim().replace(/\/+$/, '')
   const forwardedProto = String(ctx.req.header('X-Forwarded-Proto') || '').split(',')[0].trim().toLowerCase()
-  const host = String(ctx.req.header('Host') || '').trim()
+  const scheme = forwardedProto === 'https' ? 'https' : 'http'
+  const rawHost = String(ctx.req.header('Host') || '').split(',')[0].trim()
+  const safeForwardedHost = isValidHostHeader(rawForwardedHost) ? rawForwardedHost : ''
+  const safeHost = isValidHostHeader(rawHost) ? rawHost : ''
+
+  let forwardedOrigin = ''
+  if (rawForwardedUrl && /^https?:\/\//i.test(rawForwardedUrl)) {
+    try {
+      const parsed = new URL(rawForwardedUrl)
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        forwardedOrigin = parsed.origin + parsed.pathname.replace(/\/+$/, '')
+      }
+    } catch {
+      forwardedOrigin = ''
+    }
+  } else if (rawForwardedHost && /^https?:\/\//i.test(rawForwardedHost)) {
+    try {
+      const parsed = new URL(rawForwardedHost)
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        forwardedOrigin = parsed.origin + parsed.pathname.replace(/\/+$/, '')
+      }
+    } catch {
+      forwardedOrigin = ''
+    }
+  }
 
   let req_url = ''
-  if (forwardedBase) {
-    req_url = forwardedBase + rawPath
-  } else if (host) {
-    const scheme = forwardedProto === 'https' ? 'https' : 'http'
-    const prefix = String(ctx.req.header('X-Forwarded-Prefix') || '').trim().replace(/\/+$/, '')
-    const origin = `${scheme}://${host}${prefix}`
+  if (safeForwardedHost) {
+    const rawPrefix = String(ctx.req.header('X-Forwarded-Prefix') || '').split(',')[0].trim().replace(/\/+$/, '')
+    const prefix = /^\/[a-z0-9._~/-]*$/i.test(rawPrefix) && !rawPrefix.startsWith('//') ? rawPrefix : ''
+    const origin = `${scheme}://${safeForwardedHost}${prefix}`
+    req_url = `${origin}${rawPath}`
+  } else if (forwardedOrigin) {
+    req_url = forwardedOrigin + rawPath
+  } else if (safeHost) {
+    const rawPrefix = String(ctx.req.header('X-Forwarded-Prefix') || '').split(',')[0].trim().replace(/\/+$/, '')
+    const prefix = /^\/[a-z0-9._~/-]*$/i.test(rawPrefix) && !rawPrefix.startsWith('//') ? rawPrefix : ''
+    const origin = `${scheme}://${safeHost}${prefix}`
     req_url = `${origin}${rawPath}`
   } else {
     req_url = ctx.req.url.split('?')[0]
   }
 
   if (!req_url.startsWith('http')) {
-    req_url = `${forwardedProto === 'https' ? 'https' : 'http'}://${req_url}`
+    req_url = `${scheme}://${req_url}`
   }
   if (runtime === 'vercel') req_url = req_url.replace('http://', 'https://')
   return req_url
@@ -124,10 +165,14 @@ export const get_url = (ctx) => {
 /** 对外基址（scheme + host + 子路径前缀），用于拼 /audio/qishui 等绝对链接 */
 export const get_public_base = (ctx) => {
   const full = get_url(ctx)
-  const endpoint = new URL(full)
-  const dir = endpoint.pathname.replace(/\/[^/]*$/, '')
-  endpoint.pathname = dir || '/'
-  endpoint.search = ''
-  endpoint.hash = ''
-  return endpoint.toString().replace(/\/$/, '')
+  try {
+    const endpoint = new URL(full)
+    const dir = endpoint.pathname.replace(/(?:\/admin\/openmusic|\/api|\/audio\/qishui|\/test)\/?$/, '')
+    endpoint.pathname = dir || '/'
+    endpoint.search = ''
+    endpoint.hash = ''
+    return endpoint.toString().replace(/\/$/, '')
+  } catch {
+    return ''
+  }
 }
