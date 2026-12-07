@@ -1,4 +1,5 @@
 import api from './src/service/api.js'
+import { handleUserFavorite } from './src/service/user-favorite.js'
 import { handler } from './src/template.js'
 import { renderHomepage } from './src/homepage.js'
 import { adminPageHandler } from './src/admin/page.js'
@@ -22,7 +23,7 @@ app.use('*', cors())
 app.use('*', async (context, next) => {
     await next()
     const path = context.req.path
-    const logPath = ['/', '/api', '/test', '/audio/qishui'].includes(path) ? path : path.startsWith('/admin/') ? path : '[other]'
+    const logPath = ['/', '/api', '/api/user/favorite', '/test', '/audio/qishui'].includes(path) ? path : path.startsWith('/admin/') ? path : '[other]'
     if (context.res.status >= 400 && context.res.status !== 499) {
         let response = ''
         try { response = (await context.res.clone().text()).slice(0, 2000) } catch {}
@@ -81,6 +82,7 @@ app.use('*', async (c, next) => {
 })
 
 app.get('/api', openmusicMiddleware, api)
+app.post('/api/user/favorite', openmusicMiddleware, handleUserFavorite)
 app.get('/audio/qishui', openmusicMiddleware, async (c) => {
     try {
         return await qishuiAudioResponse(c)

@@ -6,7 +6,7 @@ import { get_search_songs } from "./search.js"
 import { get_search_playlists } from "./search_playlist.js"
 import { get_personal_fm } from "./personal_fm.js"
 import { get_dj_programs, get_dj_detail, get_dj_program_detail, get_dj_hot, get_search_djs } from "./dj.js"
-import { get_user_profile, get_user_playlists } from "./user.js"
+import { get_user_profile, get_user_playlists, set_user_favorite } from "./user.js"
 
 const support_type = [
     'url', 'lrc', 'song', 'playlist', 'artist', 'search', 'search_playlist', 'pic', 'fm',
@@ -73,6 +73,6 @@ const handle = async (type, id, cookie = '', options = {}) => {
 
 export default {
     register: (ctx) => {
-        ctx.register('netease', { handle, support_type })
+        ctx.register('netease', { handle, support_type, setFavorite: set_user_favorite })
     }
 }

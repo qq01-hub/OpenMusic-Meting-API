@@ -1219,6 +1219,53 @@ export const getQishuiProfile = async (cookie) => {
     }
 }
 
+const set_user_favorite = async (id, like, cookie = '', options = {}) => {
+    if (!qishuiCookieHasLogin(cookie)) {
+        throw Object.assign(new Error('Cookie 缺少汽水登录态'), { code: 'MUSIC_ACCOUNT_INVALID' })
+    }
+    const trackId = text(id)
+    if (!/^\d+$/.test(trackId)) {
+        throw Object.assign(new Error('汽水歌曲 ID 无效'), { status: 400, code: 'INVALID_SONG_ID' })
+    }
+    const targetLike = Boolean(like)
+    const path = targetLike ? '/luna/pc/me/collection/media' : '/luna/pc/me/collection/media/delete'
+    const url = urlWithParams(`${PC_API}${path}`, pcParams())
+    const body = { media: [{ type: 'track', id: trackId }], scene: '' }
+
+    let json
+    try {
+        json = await requestJson(url, {
+            method: 'POST',
+            body,
+            cookie,
+            timeout: 12000,
+        })
+    } catch (error) {
+        if (error?.code === 'MUSIC_ACCOUNT_INVALID') throw error
+        const signerUrl = text(options?.signerUrl)
+        if (!signerUrl) throw error
+        const signedParams = pcParams()
+        const signedUrl = urlWithParams(`${PC_API}${path}`, signedParams)
+        json = await requestJson(signedUrl, {
+            method: 'POST',
+            body,
+            cookie,
+            timeout: 12000,
+            signatureDeviceId: text(signedParams.device_id || '0'),
+            signatureUrl: signerUrl,
+        })
+    }
+
+    const playlistId = text(json?.playlist?.id || json?.data?.playlist?.id)
+    return {
+        success: true,
+        platform: 'qishui',
+        id: trackId,
+        liked: targetLike,
+        ...(playlistId ? { playlistId } : {}),
+    }
+}
+
 export default {
-    register: (ctx) => ctx.register('qishui', { handle, support_type }),
+    register: (ctx) => ctx.register('qishui', { handle, support_type, setFavorite: set_user_favorite }),
 }

@@ -15,6 +15,7 @@ import { format as lyricFormat, get_url } from '../util.js'
 import { wrapQishuiPlayPayload } from '../providers/qishui/audio.js'
 import { parseNeteasePagination } from '../service/netease-pagination.js'
 import { musicFailure } from '../service/music-errors.js'
+import { handleUserFavorite } from '../service/user-favorite.js'
 import { getStructuredLyrics } from '../service/structured-lyrics.js'
 import { resolveQishuiSignerUrl } from '../service/qishui-signer-config.js'
 import { isValidQuality, getQualityName } from '../quality.js'
@@ -573,6 +574,8 @@ export const adminRoutes = (app) => {
             return c.json(failure, status)
         }
     })
+
+    app.post('/admin/openmusic/favorite', openmusicMiddleware, handleUserFavorite)
 
     app.post('/admin/fm', openmusicMiddleware, async (c) => {
         const body = await c.req.json()

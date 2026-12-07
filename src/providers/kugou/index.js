@@ -1137,6 +1137,235 @@ const getUserPlaylists = async (filter, cookie) => {
   return filterKugouPlaylists(results, filter)
 }
 
+const KUGOU_LIKED_LIST_CACHE_TTL_MS = 5 * 60 * 1000
+const KUGOU_LIKED_LIST_CACHE_MAX = 256
+const kugouLikedListCache = new Map()
+let kugouLikedListCacheFetchRef = null
+
+const resolveKugouLikedListMeta = async (cookie, profile) => {
+  const { userid } = requireKugouLogin(cookie)
+  if (kugouLikedListCacheFetchRef !== globalThis.fetch) {
+    kugouLikedListCache.clear()
+    kugouLikedListCacheFetchRef = globalThis.fetch
+  }
+  const cacheKey = `${userid}:${profile.name}`
+  const cached = kugouLikedListCache.get(cacheKey)
+  if (cached && Date.now() - cached.at < KUGOU_LIKED_LIST_CACHE_TTL_MS) {
+    return cached.value
+  }
+  const req = buildKugouUserPlaylistRequest(cookie, { page: 1, pagesize: 100, profile })
+  let data
+  try {
+    data = await runKugouWithDeviceReg(cookie, profile, (activeCookie) => requestKugou(req.path, {
+      method: req.method,
+      params: req.params,
+      body: req.body,
+      headers: req.headers,
+      cookie: activeCookie,
+      profile,
+    }))
+  } catch (error) {
+    if (isKugouPlaylistAuthError(error)) {
+      throw Object.assign(new Error('酷狗账号登录已失效，请重新登录'), { code: 'MUSIC_ACCOUNT_INVALID' })
+    }
+    throw error
+  }
+  const list = Array.isArray(data?.data?.info) ? data.data.info : []
+  const liked = list.find((item) => item && Number(item.is_del) !== 1 && (
+    Number(item.listid) === 2 || Number(item.type) === 1 || text(item.name) === '我喜欢'
+  ))
+  const value = {
+    listid: Number(liked?.listid || 2),
+    globalCollectionId: text(liked?.global_collection_id || liked?.list_create_gid || liked?.gid),
+  }
+  kugouLikedListCache.delete(cacheKey)
+  kugouLikedListCache.set(cacheKey, { value, at: Date.now() })
+  while (kugouLikedListCache.size > KUGOU_LIKED_LIST_CACHE_MAX) {
+    const oldest = kugouLikedListCache.keys().next().value
+    if (oldest === undefined) break
+    kugouLikedListCache.delete(oldest)
+  }
+  return value
+}
+
+const findKugouLikedFileId = async (globalCollectionId, targetHash, cookie, profile) => {
+  if (!globalCollectionId) return 0
+  const normalizedHash = text(targetHash).toLowerCase()
+  const pagesize = 100
+  const maxPages = 20
+  let total = Infinity
+  for (let page = 0; page < maxPages && page * pagesize < total; page += 1) {
+    let data
+    try {
+      data = await runKugouWithDeviceReg(cookie, profile, (activeCookie) => requestKugou('/pubsongs/v2/get_other_list_file_nofilt', {
+        method: 'GET',
+        params: {
+          area_code: 1,
+          begin_idx: page * pagesize,
+          plat: 1,
+          type: 1,
+          mode: 1,
+          personal_switch: 1,
+          pagesize,
+          global_collection_id: globalCollectionId,
+        },
+        cookie: activeCookie,
+        profile,
+      }))
+    } catch (error) {
+      if (isKugouPlaylistAuthError(error)) {
+        throw Object.assign(new Error('酷狗账号登录已失效，请重新登录'), { code: 'MUSIC_ACCOUNT_INVALID' })
+      }
+      throw error
+    }
+    if (Number(data?.status) !== 1) return 0
+    const batch = Array.isArray(data?.data?.songs)
+      ? data.data.songs
+      : Array.isArray(data?.data?.info) ? data.data.info : []
+    total = Number(data?.data?.count ?? batch.length)
+    for (const item of batch) {
+      const itemHash = text(item?.hash || item?.FileHash || item?.filehash).toLowerCase()
+      if (itemHash && itemHash === normalizedHash) {
+        return Number(item?.fileid ?? item?.file_id ?? 0) || 0
+      }
+    }
+    if (batch.length < pagesize) break
+  }
+  return 0
+}
+
+export const setKugouUserFavorite = async (id, like, rawCookie = '', options = {}) => {
+  const cookie = typeof rawCookie === 'string'
+    ? { ...parseKugouCookie(rawCookie), __raw: rawCookie }
+    : rawCookie
+  const { token, userid } = requireKugouLogin(cookie)
+  const profile = resolveKugouProfile(cookie)
+  const { hash, albumAudioId } = normalizeKugouId(id)
+  if (!hash) {
+    throw Object.assign(new Error('酷狗歌曲 ID 无效'), { status: 400, code: 'INVALID_SONG_ID' })
+  }
+  const targetLike = Boolean(like)
+  const { listid, globalCollectionId } = await resolveKugouLikedListMeta(cookie, profile)
+
+  if (targetLike) {
+    let songName = text(options.name)
+    let artistName = text(options.artist)
+    let albumId = Number(options.albumId || 0) || 0
+    let mixsongId = Number(options.mixsongId || albumAudioId || 0) || 0
+    if (!songName) {
+      try {
+        const detailList = await song(id, cookie)
+        const detail = Array.isArray(detailList) ? detailList[0] : null
+        if (detail?.name) songName = text(detail.name)
+        if (!artistName && detail?.artist) artistName = text(detail.artist)
+      } catch {
+        // 无法反查曲名时退化使用 hash，不阻塞写入
+      }
+    }
+    const displayName = artistName && songName
+      ? `${artistName} - ${songName}`
+      : (songName || hash)
+    const clienttime = Math.floor(Date.now() / 1000)
+    let res
+    try {
+      res = await runKugouWithDeviceReg(cookie, profile, (activeCookie) => requestKugou('/cloudlist.service/v6/add_song', {
+        method: 'POST',
+        params: { last_time: clienttime, last_area: 'gztx', userid, token },
+        body: {
+          userid,
+          token,
+          listid,
+          list_ver: 0,
+          type: 0,
+          slow_upload: 1,
+          scene: 'false;null',
+          data: [{
+            number: 1,
+            name: displayName,
+            hash,
+            size: 0,
+            sort: 0,
+            timelen: 0,
+            bitrate: 0,
+            album_id: albumId,
+            mixsongid: mixsongId,
+          }],
+        },
+        cookie: activeCookie,
+        profile,
+      }))
+    } catch (error) {
+      if (isKugouPlaylistAuthError(error)) {
+        throw Object.assign(new Error('酷狗账号登录已失效，请重新登录'), { code: 'MUSIC_ACCOUNT_INVALID' })
+      }
+      throw error
+    }
+    if (Number(res?.status) !== 1) {
+      throw Object.assign(
+        new Error(text(res?.errmsg || res?.error || '酷狗加入喜欢失败')),
+        { status: 422, code: 'FAVORITE_SYNC_REJECTED' },
+      )
+    }
+    const fileid = Number(res?.data?.info?.[0]?.fileid || 0) || undefined
+    return {
+      success: true,
+      platform: 'kugou',
+      id: hash,
+      liked: true,
+      listid,
+      ...(fileid ? { fileid } : {}),
+    }
+  }
+
+  const fileid = await findKugouLikedFileId(globalCollectionId, hash, cookie, profile)
+  if (!fileid) {
+    return {
+      success: true,
+      platform: 'kugou',
+      id: hash,
+      liked: false,
+      listid,
+      alreadyAbsent: true,
+    }
+  }
+  let res
+  try {
+    res = await runKugouWithDeviceReg(cookie, profile, (activeCookie) => requestKugou('/v4/delete_songs', {
+      method: 'POST',
+      body: {
+        listid,
+        userid,
+        data: [{ fileid }],
+        type: 0,
+        token,
+        list_ver: 0,
+      },
+      headers: { 'x-router': 'cloudlist.service.kugou.com' },
+      cookie: activeCookie,
+      profile,
+    }))
+  } catch (error) {
+    if (isKugouPlaylistAuthError(error)) {
+      throw Object.assign(new Error('酷狗账号登录已失效，请重新登录'), { code: 'MUSIC_ACCOUNT_INVALID' })
+    }
+    throw error
+  }
+  if (Number(res?.status) !== 1) {
+    throw Object.assign(
+      new Error(text(res?.errmsg || res?.error || '酷狗取消喜欢失败')),
+      { status: 422, code: 'FAVORITE_SYNC_REJECTED' },
+    )
+  }
+  return {
+    success: true,
+    platform: 'kugou',
+    id: hash,
+    liked: false,
+    listid,
+    fileid,
+  }
+}
+
 const handle = async (type, id, rawCookie = '', options = {}) => {
   const cookie = { ...parseKugouCookie(rawCookie), __raw: rawCookie }
   if (type === 'search') return search(id, cookie)
@@ -1154,4 +1383,4 @@ const handle = async (type, id, rawCookie = '', options = {}) => {
 
 const support_type = ['url', 'pic', 'lrc', 'song', 'playlist', 'search', 'search_playlist', 'fm', 'user_profile', 'user_playlist']
 
-export default { register: (ctx) => ctx.register('kugou', { handle, support_type }) }
+export default { register: (ctx) => ctx.register('kugou', { handle, support_type, setFavorite: setKugouUserFavorite }) }

@@ -443,3 +443,104 @@ export const get_user_playlists = async (filter = '', cookie = '') => {
 
     return filterPlaylists(results, mode)
 }
+
+const TENCENT_SONG_ID_CACHE_TTL_MS = 5 * 60 * 1000
+const TENCENT_SONG_ID_CACHE_MAX = 512
+const tencentSongIdCache = new Map()
+let tencentSongIdCacheFetchRef = null
+
+export const resolveTencentNumericSongInfo = async (songIdOrMid) => {
+    const raw = text(songIdOrMid)
+    if (!raw) {
+        throw Object.assign(new Error('QQ 音乐歌曲 ID 无效'), { status: 400, code: 'INVALID_SONG_ID' })
+    }
+    if (/^\d+$/.test(raw)) {
+        return { songId: Number(raw), songType: 0 }
+    }
+    if (tencentSongIdCacheFetchRef !== globalThis.fetch) {
+        tencentSongIdCache.clear()
+        tencentSongIdCacheFetchRef = globalThis.fetch
+    }
+    const cached = tencentSongIdCache.get(raw)
+    if (cached && Date.now() - cached.at < TENCENT_SONG_ID_CACHE_TTL_MS) {
+        return cached.value
+    }
+    const query = encodeURIComponent(JSON.stringify({
+        songinfo: {
+            method: 'get_song_detail_yqq',
+            module: 'music.pf_song_detail_svr',
+            param: { song_mid: raw },
+        },
+    }))
+    const response = await fetch(`${MUSICU_URL}?data=${query}`, { signal: AbortSignal.timeout(15_000) })
+    if (!response.ok) {
+        throw Object.assign(new Error(`QQ 音乐歌曲详情接口返回 ${response.status}`), { status: response.status })
+    }
+    const detail = await response.json()
+    const trackInfo = detail?.songinfo?.data?.track_info
+    const songId = Number(trackInfo?.id || 0)
+    const songType = Number(trackInfo?.type ?? 0) || 0
+    if (!songId) {
+        throw Object.assign(new Error('未找到对应的 QQ 音乐曲目'), { status: 404, code: 'SONG_NOT_FOUND' })
+    }
+    const resolved = { songId, songType }
+    tencentSongIdCache.delete(raw)
+    tencentSongIdCache.set(raw, { value: resolved, at: Date.now() })
+    while (tencentSongIdCache.size > TENCENT_SONG_ID_CACHE_MAX) {
+        const oldest = tencentSongIdCache.keys().next().value
+        if (oldest === undefined) break
+        tencentSongIdCache.delete(oldest)
+    }
+    return resolved
+}
+
+export const set_user_favorite = async (songIdOrMid, like, cookie = '') => {
+    const auth = parseTencentCookie(cookie)
+    if (!auth.numUin || !auth.musickey) {
+        throw invalidAccountError('QQ 音乐 Cookie 缺少有效的 uin 或 qqmusic_key')
+    }
+    const targetLike = Boolean(like)
+    const { songId, songType } = await resolveTencentNumericSongInfo(songIdOrMid)
+    const res = await postTencentMusicu({
+        req: {
+            module: 'music.musicasset.PlaylistDetailWrite',
+            method: targetLike ? 'AddSonglist' : 'DelSonglist',
+            param: {
+                dirId: 201,
+                v_songInfo: [{ songType, songId }],
+            },
+        },
+    }, auth, cookie)
+
+    const sub = res?.req || {}
+    const subCode = Number(sub.code ?? -1)
+    if (TENCENT_AUTH_INVALID_CODES.has(subCode)) {
+        throw invalidAccountError()
+    }
+    // DelSonglist 对本就不在「我喜欢」里的曲目返回 2001，按幂等成功处理
+    if (!targetLike && subCode === 2001) {
+        return {
+            success: true,
+            platform: 'tencent',
+            id: text(songIdOrMid),
+            songId,
+            liked: false,
+            dirId: 201,
+            alreadyAbsent: true,
+        }
+    }
+    if (subCode !== 0) {
+        throw Object.assign(
+            new Error(sub?.data?.msg || sub?.data?.retmsg || `QQ 音乐${targetLike ? '加入' : '取消'}喜欢失败 (code=${subCode})`),
+            { status: 422, code: 'FAVORITE_SYNC_REJECTED' }
+        )
+    }
+    return {
+        success: true,
+        platform: 'tencent',
+        id: text(songIdOrMid),
+        songId,
+        liked: targetLike,
+        dirId: 201,
+    }
+}

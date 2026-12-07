@@ -172,3 +172,76 @@ export const get_user_playlists = async (filter = '', cookie = '') => {
 
     return filterUserPlaylists(items, filter)
 }
+
+export const set_user_favorite = async (trackId, like, cookie = '') => {
+    const parsed = parseCookieString(cookie)
+    if (!parsed.MUSIC_U) {
+        throw invalidAccountError('网易云 Cookie 缺少 MUSIC_U 登录凭证')
+    }
+    const cleanId = text(trackId)
+    if (!/^\d+$/.test(cleanId)) {
+        throw Object.assign(new Error('网易云歌曲 ID 无效'), { status: 400, code: 'INVALID_SONG_ID' })
+    }
+    const targetLike = Boolean(like)
+    const numericId = Number(cleanId)
+    const res = await request(
+        'POST',
+        'https://music.163.com/weapi/radio/like',
+        { alg: 'itembased', trackId: numericId, like: targetLike, time: 3 },
+        { crypto: 'weapi', cookie }
+    )
+    const code = Number(res?.code)
+    if (code === 301) {
+        throw invalidAccountError(res?.message || res?.msg || '网易云账号登录已失效，请重新登录')
+    }
+    if (code === 200) {
+        return {
+            success: true,
+            platform: 'netease',
+            id: cleanId,
+            liked: targetLike,
+            ...(res?.playlistId ? { playlistId: String(res.playlistId) } : {}),
+        }
+    }
+
+    // 部分特殊曲目 /radio/like 返回 500，尝试通过用户「我喜欢的音乐」歌单增删兜底
+    if (code === 500) {
+        try {
+            const likedPlaylists = await get_user_playlists('liked', cookie)
+            const likedPid = likedPlaylists?.[0]?.id
+            if (likedPid) {
+                const manip = await request(
+                    'POST',
+                    'https://music.163.com/weapi/playlist/manipulate/tracks',
+                    {
+                        op: targetLike ? 'add' : 'del',
+                        pid: likedPid,
+                        trackIds: JSON.stringify([numericId]),
+                        imme: 'true',
+                    },
+                    { crypto: 'weapi', cookie }
+                )
+                const manipCode = Number(manip?.code)
+                if (manipCode === 301) {
+                    throw invalidAccountError(manip?.message || manip?.msg || '网易云账号登录已失效，请重新登录')
+                }
+                if (manipCode === 200 || (targetLike && manipCode === 502)) {
+                    return {
+                        success: true,
+                        platform: 'netease',
+                        id: cleanId,
+                        liked: targetLike,
+                        playlistId: String(likedPid),
+                    }
+                }
+            }
+        } catch (fallbackError) {
+            if (fallbackError?.code === 'MUSIC_ACCOUNT_INVALID') throw fallbackError
+        }
+    }
+
+    throw Object.assign(
+        new Error(res?.message || res?.msg || `网易云${targetLike ? '加入' : '取消'}喜欢被平台拒绝 (${code})`),
+        { status: 422, code: 'FAVORITE_SYNC_REJECTED' }
+    )
+}
