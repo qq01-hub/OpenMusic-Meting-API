@@ -1,4 +1,6 @@
 import crypto from 'crypto-browserify'
+import { dbfsToLinearPeak, lufsToReplayGain } from '../../quality.js'
+import { kugouRsaEncrypt } from './crypto.js'
 import { prepareKugouAudioCookie, registerKugouDevice } from './device.js'
 
 const LITE_APPID = 3116
@@ -100,10 +102,49 @@ export const buildKugouSignature = (params, body = '', salt = SIGN_SALT) => {
   return md5(`${salt}${serialized}${body || ''}${salt}`)
 }
 
+export const normalizeKugouPlatform = (value = '') => {
+  const normalized = text(value).toLowerCase()
+  if (['lite', 'concept', 'youth'].includes(normalized)) return 'lite'
+  if (['standard', 'default', 'normal', 'official'].includes(normalized)) return 'standard'
+  return ''
+}
+
 export const parseKugouCookie = (raw = '') => Object.fromEntries(text(raw).split(';').map((part) => {
   const index = part.indexOf('=')
   return index > 0 ? [part.slice(0, index).trim(), part.slice(index + 1).trim()] : null
 }).filter(Boolean))
+
+export const serializeKugouCookie = (cookie = {}) => Object.entries(cookie)
+  .filter(([key, value]) => key && !key.startsWith('__') && value !== undefined && value !== null && String(value).trim() !== '')
+  .map(([key, value]) => `${key}=${String(value).trim()}`)
+  .join('; ')
+
+export const mergeKugouCookie = (rawCookie = '', updates = {}) => {
+  const merged = { ...parseKugouCookie(rawCookie) }
+  for (const [key, value] of Object.entries(updates || {})) {
+    if (!key || key.startsWith('__')) continue
+    if (value === null || value === undefined || String(value).trim() === '') {
+      delete merged[key]
+    } else {
+      merged[key] = String(value).trim()
+    }
+  }
+  return serializeKugouCookie(merged)
+}
+
+export const withKugouCookiePlatform = (rawCookie = '', platform = '') => {
+  const normalized = normalizeKugouPlatform(platform)
+  if (!normalized) return text(rawCookie)
+  const parsed = parseKugouCookie(rawCookie)
+  delete parsed.kg_platform
+  parsed.KUGOU_API_PLATFORM = normalized
+  return serializeKugouCookie(parsed)
+}
+
+export const getKugouCookiePlatform = (rawOrObj = '') => {
+  const cookie = typeof rawOrObj === 'string' ? parseKugouCookie(rawOrObj) : (rawOrObj || {})
+  return resolveKugouProfile(cookie).name
+}
 
 export const isKugouMembershipRequestParamError = (error) => [20010, 20017].includes(Number(error?.code || error?.error_code))
 export const isKugouNonFatalError = (error) => {
@@ -170,7 +211,15 @@ export const requestKugou = async (path, { params = {}, method = 'GET', body, co
     headers: {
       Accept: 'application/json, text/plain, */*',
       'User-Agent': 'Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi',
-      ...(signed ? { dfid: device.dfid, mid: device.mid, clienttime: String(clienttime) } : {}),
+      ...(signed ? {
+        dfid: device.dfid,
+        mid: device.mid,
+        clienttime: String(clienttime),
+        'kg-rc': '1',
+        'kg-thash': '5d816a0',
+        'kg-rec': '1',
+        'kg-rf': 'B9EDA08A64250DEFFBCADDEE00F8F25F',
+      } : {}),
       ...(body !== undefined ? { 'Content-Type': typeof body === 'string' ? 'application/x-www-form-urlencoded' : 'application/json' } : {}),
       'x-router': headers['x-router'] || '',
       ...headers,
@@ -224,18 +273,19 @@ export const mapKugouPlaylist = (item = {}) => ({
 })
 
 const searchPlaylist = async (keyword, cookie) => {
+  const profile = resolveKugouProfile(cookie)
   const data = await requestKugou('/v1/search/special', {
-    params: { keyword, page: 1, pagesize: 30, platform: 'AndroidFilter' }, cookie,
+    params: { keyword, page: 1, pagesize: 30, platform: 'AndroidFilter' }, cookie, profile,
     headers: { 'x-router': 'complexsearch.kugou.com' },
   })
   const list = data?.data?.lists || data?.data?.info || data?.lists || []
   return Array.isArray(list) ? list.map(mapKugouPlaylist).filter((item) => item.id) : []
 }
 
-export const buildKugouFmRequest = (cookie = {}, clienttime = Date.now()) => {
+export const buildKugouFmRequest = (cookie = {}, clienttime = Date.now(), profile = resolveKugouProfile(cookie)) => {
   const userid = text(cookie.userid)
   const body = {
-    appid: LITE_APPID,
+    appid: profile.appid,
     clienttime,
     mid: text(cookie.KUGOU_API_MID || cookie.mid || cookie.kg_mid || MID),
     action: 'play',
@@ -246,11 +296,11 @@ export const buildKugouFmRequest = (cookie = {}, clienttime = Date.now()) => {
     platform: 'ios',
     area_code: 1,
     remain_songcnt: 0,
-    clientver: LITE_CLIENTVER,
+    clientver: profile.clientver,
     is_overplay: 0,
     mode: 'normal',
     fakem: 'ca981cfc583a4c37f28d2d49000013c16a0a',
-    key: md5(String(LITE_APPID) + SIGN_SALT + String(LITE_CLIENTVER) + String(clienttime)),
+    key: md5(String(profile.appid) + profile.signSalt + String(profile.clientver) + String(clienttime)),
   }
   if (userid) {
     body.userid = userid
@@ -258,15 +308,17 @@ export const buildKugouFmRequest = (cookie = {}, clienttime = Date.now()) => {
   }
   if (text(cookie.token)) body.token = cookie.token
   if (cookie.vip_type !== undefined && cookie.vip_type !== '') body.vip_type = cookie.vip_type
-  return { path: '/v2/personal_recommend', method: 'POST', body, router: 'persnfm.service.kugou.com' }
+  return { path: '/v2/personal_recommend', method: 'POST', body, router: 'persnfm.service.kugou.com', profile }
 }
 
 const personalFm = async (cookie) => {
-  const request = buildKugouFmRequest(cookie)
+  const profile = resolveKugouProfile(cookie)
+  const request = buildKugouFmRequest(cookie, Date.now(), profile)
   const data = await requestKugou(request.path, {
     method: request.method,
     body: request.body,
     cookie,
+    profile,
     headers: { 'x-router': request.router },
   })
   return extractSongs(data)
@@ -284,9 +336,10 @@ export const buildKugouSongRequest = (id) => {
 }
 
 const song = async (id, cookie) => {
+  const profile = resolveKugouProfile(cookie)
   const request = buildKugouSongRequest(id)
   return extractSongs(await requestKugou(request.path, {
-    method: request.method, params: request.params, cookie,
+    method: request.method, params: request.params, cookie, profile,
     base: request.base, headers: request.headers,
   }))
 }
@@ -376,9 +429,60 @@ export const buildKugouPlaylistRequest = (id, { page = 1, pagesize = 100, client
 
 export const isKugouCollectionId = (value = '') => /^collection_[A-Za-z0-9_]+$/i.test(text(value))
 
-const playlist = async (id, cookie) => {
+export const encryptKugouRsa = (data, profile = KUGOU_PROFILES.lite) =>
+  kugouRsaEncrypt(data, profile?.name === 'standard' ? 'standard' : 'lite')
+
+const runKugouWithDeviceReg = async (cookie, profile, operation) => {
+  let activeCookie = prepareKugouAudioCookie(cookie, profile)
   try {
-    const resolvedId = await resolveKugouPlaylistId(id, cookie)
+    return await operation(activeCookie)
+  } catch (error) {
+    const dfid = text(activeCookie.dfid || activeCookie.kg_dfid)
+    if (Number(error?.code || error?.error_code) !== 20028 || (dfid && dfid !== '-')) throw error
+    activeCookie = await registerKugouDevice(activeCookie, profile, requestKugou)
+    return operation(activeCookie)
+  }
+}
+
+const fetchAuthenticatedKugouPlaylist = async (collectionId, cookie) => {
+  const profile = resolveKugouProfile(cookie)
+  const pagesize = 100
+  const maxPages = 10
+  const allSongs = []
+  let total = Infinity
+  for (let page = 0; page < maxPages && allSongs.length < total; page += 1) {
+    const data = await runKugouWithDeviceReg(cookie, profile, (activeCookie) => requestKugou('/pubsongs/v2/get_other_list_file_nofilt', {
+      method: 'GET',
+      params: {
+        area_code: 1,
+        begin_idx: page * pagesize,
+        plat: 1,
+        type: 1,
+        mode: 1,
+        personal_switch: 1,
+        extend_fields: 'abtags,hot_cmt,popularization',
+        pagesize,
+        global_collection_id: collectionId,
+      },
+      cookie: activeCookie,
+      profile,
+    }))
+    if (Number(data?.status) !== 1) return null
+    const batch = Array.isArray(data?.data?.songs)
+      ? data.data.songs
+      : Array.isArray(data?.data?.info) ? data.data.info : []
+    total = Number(data?.data?.count ?? batch.length)
+    if (!batch.length) break
+    allSongs.push(...batch)
+    if (batch.length < pagesize) break
+  }
+  return allSongs.map(mapKugouSong).filter((song) => song.id)
+}
+
+const playlist = async (id, cookie) => {
+  let resolvedId = ''
+  try {
+    resolvedId = await resolveKugouPlaylistId(id, cookie)
     const allSongs = []
     const mid = randomMid()
     let page = 1
@@ -393,14 +497,27 @@ const playlist = async (id, cookie) => {
       allSongs.push(...pageSongs)
       page += 1
     }
-    return allSongs.map(mapKugouSong).filter((song) => song.id)
+    const mapped = allSongs.map(mapKugouSong).filter((song) => song.id)
+    if (mapped.length) return mapped
   } catch (error) {
-    // Kugou returns 20010 for unavailable/private collections and occasionally
-    // responds with 5xx when this legacy endpoint is degraded. A provider miss
-    // should not turn the unified API request into an internal server error.
-    if (isKugouNonFatalError(error)) return []
-    throw error
+    // 公开 H5 歌单接口对私密歌单返回 20010 或异常；先记录并允许带登录态的私密歌单接口兜底
+    if (!isKugouNonFatalError(error) && !(text(cookie?.token) && text(cookie?.userid) && isKugouCollectionId(resolvedId))) {
+      throw error
+    }
   }
+
+  if (text(cookie?.token) && text(cookie?.userid) && isKugouCollectionId(resolvedId)) {
+    try {
+      const authSongs = await fetchAuthenticatedKugouPlaylist(resolvedId, cookie)
+      if (Array.isArray(authSongs)) return authSongs
+    } catch (error) {
+      if ([35005, 20018].includes(Number(error?.code || error?.error_code))) {
+        throw Object.assign(new Error('酷狗 token 已失效，请重新登录'), { code: 'MUSIC_ACCOUNT_INVALID' })
+      }
+      if (!isKugouNonFatalError(error)) throw error
+    }
+  }
+  return []
 }
 
 const KUGOU_QUALITY_MAP = {
@@ -423,10 +540,17 @@ const KUGOU_QUALITY_MAP = {
 
 export const getKugouQuality = (quality = 'standard') => KUGOU_QUALITY_MAP[String(quality).toLowerCase()] || KUGOU_QUALITY_MAP.standard
 
+/**
+ * 酷狗 /v5/url 返回的 volume 为歌曲绝对响度（LUFS，如 -10.4），volume_peak 为 True Peak（dBFS，如 -0.1 / +0.2）。
+ * 统一换算为与 QQ / 网易云 / 汽水一致的 -18 LUFS 增益修正值（gain）与线性峰值（peak）。
+ */
 export const mapKugouLoudness = (info = {}) => {
   const toFinite = (v) => (v !== null && v !== undefined && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v))) ? Number(v) : undefined
-  const gain = toFinite(info.volume)
-  const peak = toFinite(info.volume_peak)
+  const rawVolume = toFinite(info.volume)
+  const rawPeak = toFinite(info.volume_peak)
+  if (rawVolume === 0 && rawPeak === 0) return undefined
+  const gain = lufsToReplayGain(rawVolume)
+  const peak = dbfsToLinearPeak(rawPeak)
   const loudness = {}
   if (gain !== undefined) loudness.gain = gain
   if (peak !== undefined) loudness.peak = peak
@@ -441,10 +565,17 @@ export const getKugouActualQuality = (info = {}) => {
 
   const bitrate = Number(info.bitRate ?? info.bitrate ?? info.bit_rate ?? 0)
   const kbps = bitrate > 10_000 ? bitrate / 1000 : bitrate
+  const fileSize = Number(info.fileSize ?? info.filesize ?? info.file_size ?? 0)
+  const rawDuration = Number(info.timeLength ?? info.timelength ?? info.duration ?? 0)
+  const durationSec = rawDuration > 10_000 ? rawDuration / 1000 : rawDuration
+  const estimatedKbps = fileSize > 0 && durationSec > 0 ? (fileSize * 8) / durationSec / 1000 : 0
+  const effectiveKbps = kbps > 0 ? kbps : estimatedKbps
   const extension = text(info.extName || info.extname || info.ext || '').toLowerCase()
-  if (extension || bitrate > 0) {
-    if (extension === 'flac' || kbps >= 700) return KUGOU_QUALITY_MAP.flac
-    if (kbps >= 280) return KUGOU_QUALITY_MAP['320']
+  if (extension || effectiveKbps > 0) {
+    if (extension === 'flac' || effectiveKbps >= 700) {
+      return effectiveKbps >= 1450 ? KUGOU_QUALITY_MAP.hires : KUGOU_QUALITY_MAP.flac
+    }
+    if (effectiveKbps >= 280) return KUGOU_QUALITY_MAP['320']
     return KUGOU_QUALITY_MAP.standard
   }
 
@@ -454,15 +585,128 @@ export const getKugouActualQuality = (info = {}) => {
 const positive = (value) => value === true || Number(value) > 0 || ['true', 'yes', 'vip'].includes(String(value || '').toLowerCase())
 const svip = (value) => value === true || Number(value) > 0 || ['true', 'yes', 'svip', 'super_vip', 'supervip'].includes(String(value || '').toLowerCase())
 
-export const mapKugouMembership = (payload = {}, cookie = {}) => {
+export const parseKugouVipTime = (value) => {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return 0
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value > 100_000_000_000 ? value : value * 1000
+  }
+  const valueText = text(value)
+  if (!valueText || valueText.startsWith('0000-')) return 0
+  if (/^\d{10}$/.test(valueText)) return Number(valueText) * 1000
+  if (/^\d{13}$/.test(valueText)) return Number(valueText)
+  const candidate = valueText.replace(' ', 'T')
+  const timestamp = Date.parse(/[zZ]|[+-]\d{2}:?\d{2}$/.test(candidate) ? candidate : `${candidate}+08:00`)
+  return Number.isFinite(timestamp) ? timestamp : 0
+}
+
+export const summarizeKugouMemberships = (payload = {}, now = Date.now()) => {
+  const data = payload?.data?.data || payload?.data || payload || {}
+  const memberships = new Map()
+  const add = (id, name, expires, flag) => {
+    const expiresAt = parseKugouVipTime(expires)
+    const item = {
+      id,
+      name,
+      expireTime: expiresAt ? text(expires) : '',
+      expiresAt,
+      status: expiresAt ? (expiresAt > now ? 'active' : 'expired') : (positive(flag) ? 'active' : 'inactive'),
+    }
+    const previous = memberships.get(id)
+    if (!previous || expiresAt > (previous.expiresAt || 0) || (item.status === 'active' && previous.status !== 'active')) {
+      memberships.set(id, item)
+    }
+  }
+  for (const item of Array.isArray(data.busi_vip) ? data.busi_vip : []) {
+    const business = text(item?.busi_type).toLowerCase()
+    const product = text(item?.product_type).toLowerCase()
+    if (!business || !product) continue
+    const label = business === 'concept'
+      ? (product === 'tvip' ? '概念畅听VIP' : product === 'svip' ? '概念VIP' : `概念${product.toUpperCase()}`)
+      : `${business}/${product}`
+    add(`${business}/${product}`, label, item?.vip_end_time || item?.vip_clearday, item?.is_vip)
+  }
+  const ordinaryExpire = data.vip_end_time || data.expire_time || data.expire
+  if (parseKugouVipTime(ordinaryExpire) || positive(data.is_vip) || Number(data.vip_type) > 0) {
+    add('regular/vip', '豪华VIP', ordinaryExpire, data.is_vip || data.vip_type)
+  }
+  const superExpire = data.su_vip_end_time || data.su_vip_clearday
+  if (parseKugouVipTime(superExpire) || [data.is_svip, data.isSvip, data.svip, data.super_vip, data.superVip, data.is_super_vip, data.isSuperVip].some(svip)) {
+    add('regular/svip', '超级VIP', superExpire, data.is_svip ?? data.super_vip ?? 1)
+  }
+  return [...memberships.values()].map(({ expiresAt, ...rest }) => rest)
+}
+
+export const mapKugouMembership = (payload = {}, cookie = {}, now = Date.now()) => {
   const data = payload?.data?.data || payload?.data || payload || {}
   const vipType = Number(data.vip_type ?? data.vipType ?? data.type ?? cookie.vip_type ?? 0) || 0
-  const isSvip = [
+  const busiVip = Array.isArray(data.busi_vip) ? data.busi_vip : []
+  let conceptSvip = false
+  let conceptTvip = false
+  let conceptOtherVip = false
+  let busiRegularVip = false
+  let busiRegularSvip = false
+  let conceptExpireTime = ''
+  let conceptExpireAt = 0
+
+  for (const item of busiVip) {
+    if (!item || typeof item !== 'object') continue
+    const business = text(item.busi_type).toLowerCase()
+    const product = text(item.product_type).toLowerCase()
+    const rawExpire = item.vip_end_time || item.vip_clearday
+    const expiresAt = parseKugouVipTime(rawExpire)
+    const active = expiresAt > 0 ? expiresAt > now : positive(item.is_vip)
+    if (!active) continue
+    if (business === 'concept') {
+      if (product === 'svip') conceptSvip = true
+      else if (product === 'tvip') conceptTvip = true
+      else conceptOtherVip = true
+      if (expiresAt > conceptExpireAt) {
+        conceptExpireAt = expiresAt
+        conceptExpireTime = text(rawExpire)
+      }
+    } else if (['svip', 'super_vip', 'supervip'].includes(product)) {
+      busiRegularSvip = true
+    } else if (product.includes('vip') || positive(item.is_vip)) {
+      busiRegularVip = true
+    }
+  }
+
+  const superExpireRaw = data.su_vip_end_time || data.su_vip_clearday
+  const superExpireAt = parseKugouVipTime(superExpireRaw)
+  const topLevelSvip = [
     data.is_svip, data.isSvip, data.svip, data.super_vip, data.superVip,
     data.is_super_vip, data.isSuperVip,
   ].some(svip) || ['svip', 'super_vip', 'supervip'].includes(String(data.product_type ?? data.productType ?? data.vip_name ?? data.vipName ?? '').toLowerCase())
-  const isVip = isSvip || [data.is_vip, data.isVip, data.vip, data.vip_status, data.vipStatus].some(positive) || vipType > 0
-  return { vipType, isVip, isSvip, canPlayVip: isVip, canPlaySvip: isSvip }
+  // 注意：概念版 busi_vip 中 busi_type=concept 的 product_type=svip 仅代表概念版 VIP，
+  // 对齐 KuGouMusicApi/module/privilege_lite.js，不能播放蝰蛇母带/超清/全景声，仅正版超级 VIP 具备 SVIP 权限。
+  const isSvip = busiRegularSvip || (superExpireAt > 0 ? superExpireAt > now : topLevelSvip)
+
+  const ordinaryExpireRaw = data.vip_end_time || data.expire_time || data.expire
+  const ordinaryExpireAt = parseKugouVipTime(ordinaryExpireRaw)
+  const topLevelVip = [data.is_vip, data.isVip, data.vip, data.vip_status, data.vipStatus].some(positive) || vipType > 0
+  const ordinaryVipActive = ordinaryExpireAt > 0 ? ordinaryExpireAt > now : topLevelVip
+
+  const conceptVip = conceptSvip || conceptTvip || conceptOtherVip
+  const conceptTier = conceptSvip ? 'svip' : conceptTvip ? 'tvip' : conceptVip ? 'vip' : ''
+  const isVip = isSvip || busiRegularVip || ordinaryVipActive || conceptVip
+  const memberships = summarizeKugouMemberships(data, now)
+  const activeExpire = (superExpireAt > now && text(superExpireRaw))
+    || conceptExpireTime
+    || (ordinaryExpireAt > now && text(ordinaryExpireRaw))
+    || memberships.find((item) => item.status === 'active' && item.expireTime)?.expireTime
+    || ''
+
+  return {
+    vipType,
+    isVip,
+    isSvip,
+    canPlayVip: isVip,
+    canPlaySvip: isSvip,
+    conceptVip,
+    ...(conceptTier ? { conceptTier } : {}),
+    ...(activeExpire ? { vipExpireTime: activeExpire } : {}),
+    ...(memberships.length ? { memberships } : {}),
+  }
 }
 const KUGOU_FAIL_LABELS = {
   pkg: '版权受限',
@@ -476,7 +720,7 @@ const KUGOU_FAIL_LABELS = {
  * （Meting 的扫码登录是 lite appid 体系签发的 token），匿名则走标准版
  */
 export const resolveKugouProfile = (cookie = {}) => {
-  const platform = text(cookie.KUGOU_API_PLATFORM || cookie.kg_platform).toLowerCase()
+  const platform = normalizeKugouPlatform(cookie.KUGOU_API_PLATFORM || cookie.kg_platform)
   if (platform === 'lite') return KUGOU_PROFILES.lite
   if (platform === 'standard') return KUGOU_PROFILES.standard
   return text(cookie.token) ? KUGOU_PROFILES.lite : KUGOU_PROFILES.standard
@@ -532,8 +776,74 @@ const requestKugouAuthorizedAudioInfo = async (hash, albumAudioId, requested, co
   return data?.data || data
 }
 
+const pickKugouPrivAudioInfo = (payload, requestedQuality) => {
+  const candidates = []
+  const collect = (node) => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      node.forEach(collect)
+      return
+    }
+    if (node.info && typeof node.info === 'object') candidates.push(node.info)
+    if (node.tracker_url || node.play_url || node.url || node.backupUrl || node.backup_url) candidates.push(node)
+    if (Array.isArray(node.relate_goods)) node.relate_goods.forEach(collect)
+    if (Array.isArray(node.data)) node.data.forEach(collect)
+  }
+  collect(payload?.data || payload)
+  const playable = candidates.filter((item) => Boolean(kugouAudioLink(item)))
+  if (!playable.length) return null
+  const target = String(requestedQuality ?? '').toLowerCase()
+  return playable.find((item) => text(item.quality || item.quality_name).toLowerCase() === target) || playable[0]
+}
+
+// 对齐 KuGouMusicApi module/song_url_new.js (/v6/priv_url)，作为概念版带 vip_token 时的补充取链路径
+const requestKugouPrivAudioInfo = async (hash, albumAudioId, requested, cookie, profile) => {
+  if (profile.name !== 'lite' || !text(cookie.token) || !text(cookie.userid) || !text(cookie.vip_token)) return null
+  const clienttimeMs = Date.now()
+  const body = {
+    area_code: '1',
+    behavior: 'play',
+    qualities: ['128', '320', 'flac', 'high', 'multitrack', 'viper_atmos', 'viper_tape', 'viper_clear', 'super'],
+    resource: {
+      album_audio_id: albumAudioId,
+      collect_list_id: '3',
+      collect_time: clienttimeMs,
+      hash,
+      id: 0,
+      page_id: 1,
+      type: 'audio',
+    },
+    token: text(cookie.token),
+    tracker_param: {
+      all_m: 1,
+      auth: text(cookie.auth),
+      is_free_part: 0,
+      key: buildKugouTrackKey(hash, cookie, profile),
+      module_id: 0,
+      need_climax: 1,
+      need_xcdn: 1,
+      open_time: '',
+      pid: String(profile.pid),
+      pidversion: '3001',
+      priv_vip_type: '6',
+      viptoken: text(cookie.vip_token),
+    },
+    userid: text(cookie.userid),
+    vip: Number(cookie.vip_type || 0) || 0,
+  }
+  const data = await requestKugou('/v6/priv_url', {
+    method: 'POST',
+    body,
+    cookie,
+    profile,
+    timeoutMs: 10_000,
+    headers: { 'x-router': 'tracker.kugou.com' },
+  })
+  return pickKugouPrivAudioInfo(data, requested.request)
+}
+
 const kugouAudioLink = (info) =>
-  [info?.play_url, info?.url, info?.ori_url, info?.backupUrl, info?.backup_url].flat()
+  [info?.play_url, info?.url, info?.ori_url, info?.tracker_url, info?.backupUrl, info?.backup_url].flat()
     .find((value) => {
       if (typeof value !== 'string' || !/^https?:\/\/\S+$/i.test(value.trim())) return false
       try {
@@ -598,6 +908,17 @@ const audioUrl = async (id, quality, cookie) => {
         reason = text(error.message) || reason
       }
     }
+    if (!kugouAudioLink(info)) {
+      try {
+        const privileged = await withDeviceRegistration(() => requestKugouPrivAudioInfo(hash, albumAudioId, requested, attemptCookie, profile))
+        if (privileged) {
+          pic ||= imageUrl(info?.trans_param?.union_cover || info?.img || info?.image)
+          info = privileged
+        }
+      } catch (error) {
+        reason = text(error.message) || reason
+      }
+    }
     const cover = imageUrl(info?.trans_param?.union_cover || info?.img || info?.image)
     pic ||= cover
     const url = kugouAudioLink(info)
@@ -628,6 +949,194 @@ const lyric = async (id, cookie) => {
   return { lyric: content ? Buffer.from(content, 'base64').toString('utf8') : '' }
 }
 
+const normalizeKugouPlaylistFilter = (value = '') => {
+  const filter = text(value).toLowerCase()
+  if (['liked', 'created', 'collected', 'all'].includes(filter)) return filter
+  return 'all'
+}
+
+const filterKugouPlaylists = (playlists = [], filter = 'all') => {
+  const mode = normalizeKugouPlaylistFilter(filter)
+  if (mode === 'liked') return playlists.filter((item) => item.category === 'liked' || item.isLiked)
+  if (mode === 'created') return playlists.filter((item) => item.category === 'created' || item.category === 'liked')
+  if (mode === 'collected') return playlists.filter((item) => item.category === 'collected')
+  return playlists
+}
+
+const requireKugouLogin = (cookie = {}) => {
+  const token = text(cookie.token)
+  const userid = text(cookie.userid)
+  if (!token || !userid) {
+    throw Object.assign(new Error('酷狗音乐 Cookie 缺少 token 或 userid 登录凭证'), { code: 'MUSIC_ACCOUNT_INVALID' })
+  }
+  return { token, userid }
+}
+
+export const buildKugouUserDetailRequest = (cookie = {}, {
+  clienttime = Math.floor(Date.now() / 1000),
+  profile = resolveKugouProfile(cookie),
+} = {}) => {
+  const { token, userid } = requireKugouLogin(cookie)
+  return {
+    path: '/v3/get_my_info',
+    method: 'POST',
+    params: { plat: 1 },
+    body: {
+      visit_time: clienttime,
+      usertype: 1,
+      p: encryptKugouRsa({ token, clienttime }, profile).toUpperCase(),
+      userid: Number(userid) || userid,
+    },
+    headers: { 'x-router': 'usercenter.kugou.com' },
+    profile,
+  }
+}
+
+export const buildKugouUserPlaylistRequest = (cookie = {}, {
+  page = 1,
+  pagesize = 100,
+  profile = resolveKugouProfile(cookie),
+} = {}) => {
+  const { token, userid } = requireKugouLogin(cookie)
+  return {
+    path: '/v7/get_all_list',
+    method: 'POST',
+    params: { plat: 1, userid: Number(userid) || userid, token },
+    body: {
+      userid,
+      token,
+      total_ver: 979,
+      type: 2,
+      page,
+      pagesize,
+    },
+    headers: { 'x-router': 'cloudlist.service.kugou.com' },
+    profile,
+  }
+}
+
+export const mapKugouUserPlaylist = (item = {}, currentUserId = '') => {
+  if (!item || Number(item.is_del) === 1 || (item.status !== undefined && Number(item.status) === 0)) return null
+  const id = text(item.global_collection_id || item.list_create_gid || item.gid || item.specialid || item.listid)
+  if (!id) return null
+  const title = text(item.name || item.specialname || item.title)
+  const isLiked = Number(item.listid) === 2 || Number(item.type) === 1 || title === '我喜欢'
+  const creatorId = text(item.list_create_userid || item.userid)
+  const isCollected = !isLiked && (
+    Number(item.source) === 2
+    || (creatorId && currentUserId && creatorId !== String(currentUserId))
+  )
+  const category = isLiked ? 'liked' : isCollected ? 'collected' : 'created'
+  const isPrivate = Number(item.is_pri) === 1 || (item.is_publish !== undefined && Number(item.is_publish) === 0)
+  return {
+    id,
+    title: title || (isLiked ? '我喜欢' : '未命名歌单'),
+    author: text(item.list_create_username || item.nickname || item.username),
+    pic: imageUrl(item.pic || item.img || item.image || item.imgurl),
+    url: id,
+    trackCount: Number(item.count ?? item.song_count ?? item.trackCount ?? 0) || 0,
+    category,
+    isLiked,
+    isPrivate,
+    source: 'kugou',
+  }
+}
+
+const isKugouDetailAuthError = (error) => [35005, 20018, 20006].includes(Number(error?.code || error?.error_code))
+const isKugouPlaylistAuthError = (error) => [35005, 20018, 20017, 20006, 20010].includes(Number(error?.code || error?.error_code))
+
+const getUserProfile = async (cookie) => {
+  const { userid } = requireKugouLogin(cookie)
+  const profile = resolveKugouProfile(cookie)
+  const detailReq = buildKugouUserDetailRequest(cookie, { profile })
+  const [detailSettled, vipSettled] = await Promise.allSettled([
+    runKugouWithDeviceReg(cookie, profile, (activeCookie) => requestKugou(detailReq.path, {
+      method: detailReq.method,
+      params: detailReq.params,
+      body: detailReq.body,
+      headers: detailReq.headers,
+      cookie: activeCookie,
+      profile,
+    })),
+    runKugouWithDeviceReg(cookie, profile, (activeCookie) => requestKugou('/v1/get_union_vip', {
+      base: 'https://kugouvip.kugou.com',
+      params: { busi_type: 'concept' },
+      cookie: activeCookie,
+      profile,
+    })),
+  ])
+
+  if (detailSettled.status === 'rejected') {
+    if (isKugouDetailAuthError(detailSettled.reason)) {
+      throw Object.assign(new Error('酷狗账号登录已失效，请重新登录'), { code: 'MUSIC_ACCOUNT_INVALID' })
+    }
+    if (vipSettled.status === 'rejected') throw detailSettled.reason
+  }
+  if (vipSettled.status === 'rejected' && isKugouDetailAuthError(vipSettled.reason)) {
+    throw Object.assign(new Error('酷狗账号登录已失效，请重新登录'), { code: 'MUSIC_ACCOUNT_INVALID' })
+  }
+
+  const detail = detailSettled.status === 'fulfilled' ? (detailSettled.value?.data || detailSettled.value || {}) : {}
+  const vipData = vipSettled.status === 'fulfilled' ? vipSettled.value : {}
+  const membership = mapKugouMembership(vipData, cookie)
+  const stats = {}
+  if (detail.follows !== undefined) stats.follows = Number(detail.follows) || 0
+  if (detail.fans !== undefined) stats.fans = Number(detail.fans) || 0
+  if (detail.total_listen_count !== undefined) stats.listenSongs = Number(detail.total_listen_count) || 0
+
+  return {
+    platform: 'kugou',
+    kugouPlatform: profile.name,
+    userId: text(detail.userid || detail.user_id || userid),
+    nickname: text(detail.nickname || detail.nick_name || vipData?.data?.nickname) || '酷狗用户',
+    avatarUrl: imageUrl(detail.pic || detail.avatar || detail.headimg || vipData?.data?.avatar),
+    signature: text(detail.descri || detail.signature || detail.intro),
+    ...membership,
+    stats,
+  }
+}
+
+const getUserPlaylists = async (filter, cookie) => {
+  const { userid } = requireKugouLogin(cookie)
+  const profile = resolveKugouProfile(cookie)
+  const pagesize = 100
+  const maxPages = 5
+  const results = []
+  const seen = new Set()
+
+  for (let page = 1; page <= maxPages; page += 1) {
+    const req = buildKugouUserPlaylistRequest(cookie, { page, pagesize, profile })
+    let data
+    try {
+      data = await runKugouWithDeviceReg(cookie, profile, (activeCookie) => requestKugou(req.path, {
+        method: req.method,
+        params: req.params,
+        body: req.body,
+        headers: req.headers,
+        cookie: activeCookie,
+        profile,
+      }))
+    } catch (error) {
+      if (isKugouPlaylistAuthError(error)) {
+        throw Object.assign(new Error('酷狗账号登录已失效，请重新登录'), { code: 'MUSIC_ACCOUNT_INVALID' })
+      }
+      throw error
+    }
+    const list = Array.isArray(data?.data?.info) ? data.data.info : []
+    for (const raw of list) {
+      const mapped = mapKugouUserPlaylist(raw, userid)
+      if (mapped && !seen.has(mapped.id)) {
+        seen.add(mapped.id)
+        results.push(mapped)
+      }
+    }
+    if (list.length < pagesize) break
+  }
+
+  results.sort((a, b) => Number(b.isLiked) - Number(a.isLiked))
+  return filterKugouPlaylists(results, filter)
+}
+
 const handle = async (type, id, rawCookie = '', options = {}) => {
   const cookie = { ...parseKugouCookie(rawCookie), __raw: rawCookie }
   if (type === 'search') return search(id, cookie)
@@ -638,9 +1147,11 @@ const handle = async (type, id, rawCookie = '', options = {}) => {
   if (type === 'lrc') return lyric(id, cookie)
   if (type === 'pic') return (await audioUrl(id, 'standard', cookie)).pic || ''
   if (type === 'fm') return personalFm(cookie)
+  if (type === 'user_profile') return getUserProfile(cookie)
+  if (type === 'user_playlist') return getUserPlaylists(id, cookie)
   return []
 }
 
-const support_type = ['url', 'pic', 'lrc', 'song', 'playlist', 'search', 'search_playlist', 'fm']
+const support_type = ['url', 'pic', 'lrc', 'song', 'playlist', 'search', 'search_playlist', 'fm', 'user_profile', 'user_playlist']
 
 export default { register: (ctx) => ctx.register('kugou', { handle, support_type }) }

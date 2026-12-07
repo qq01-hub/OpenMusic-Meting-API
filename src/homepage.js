@@ -664,11 +664,11 @@ ${baseUrl}api?server=kugou&type=pic&id=72db6da75ffe23a3a6361bdb8f44d5f4</pre></d
   "url": "https://.../song.flac",
   "quality": "无损",
   "duration": 260,
-  "loudness": { "gain": -10.1, "peak": 1.6 }
+  "loudness": { "gain": -7.6, "peak": 0.9886 }
 }</pre></div>
           <div class="note" style="margin-top:10px">
             <code>duration</code>：音频时长，单位为秒（<code>260</code> 即 4 分 20 秒） ·
-            <code>loudness</code>：标准化响度信息。酷狗映射 <code>volume</code> 为 <code>gain</code>、<code>volume_peak</code> 为 <code>peak</code>；平台未提供时为 <code>null</code><br>
+            <code>loudness</code>：标准化响度信息（全平台统一 <code>-18 LUFS</code> 相对增益 <code>gain</code> 与线性峰值 <code>peak</code>；酷狗 <code>volume</code>/<code>volume_peak</code> 与汽水 <code>video_model.volume</code> 自动换算，平台未提供时为 <code>null</code>）<br>
             <code>pic</code> → 302 · <code>lrc</code> → 纯文本 ·
             非法参数 <strong>400</strong> · 无播放链 <strong>403</strong>
           </div>

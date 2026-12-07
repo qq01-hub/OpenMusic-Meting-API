@@ -1,0 +1,174 @@
+import { request } from './util.js'
+
+const text = (value) => String(value ?? '').trim()
+const httpsUrl = (value) => text(value).replace(/^http:\/\//i, 'https://')
+
+const parseCookieString = (cookieString = '') => {
+    const cookies = {}
+    String(cookieString || '').split(';').forEach((item) => {
+        const idx = item.indexOf('=')
+        if (idx <= 0) return
+        const key = item.slice(0, idx).trim()
+        const value = item.slice(idx + 1).trim()
+        if (key && value) cookies[key] = value
+    })
+    return cookies
+}
+
+const detectSvip = (...sources) => sources.some((source) => {
+    if (!source || typeof source !== 'object') return false
+    return source.isSvip === true
+        || source.is_svip === true
+        || source.isSuperVip === true
+        || source.is_super_vip === true
+        || source.svip === true
+        || source.superVip === true
+        || source.super_vip === true
+        || Number(source.svipType || source.svip_type || source.superVipType || source.super_vip_type) > 0
+        || ['svip', 'supervip'].includes(String(source.vipStage || source.vip_stage || source.vipLevelName || source.vip_level_name || '').toLowerCase().replace(/[ _-]/g, ''))
+})
+
+const invalidAccountError = (message = '网易云账号登录已失效，请重新登录') =>
+    Object.assign(new Error(message), { code: 'MUSIC_ACCOUNT_INVALID' })
+
+const fetchNeteaseAccount = async (cookie = '') => {
+    const parsed = parseCookieString(cookie)
+    if (!parsed.MUSIC_U) {
+        throw invalidAccountError('网易云 Cookie 缺少 MUSIC_U 登录凭证')
+    }
+    const res = await request(
+        'POST',
+        'https://music.163.com/weapi/w/nuser/account/get',
+        {},
+        { crypto: 'weapi', cookie }
+    )
+    if (Number(res?.code) === 301 || !res?.account?.id) {
+        throw invalidAccountError(res?.message || res?.msg || '网易云账号登录已失效，请重新登录')
+    }
+    if (Number(res?.code) !== 200) {
+        throw new Error(res?.message || res?.msg || `网易云账号接口返回异常 (${res?.code})`)
+    }
+    return res
+}
+
+export const normalizeUserPlaylistFilter = (value = '') => {
+    const filter = text(value).toLowerCase()
+    if (['liked', 'created', 'collected', 'all'].includes(filter)) return filter
+    return 'all'
+}
+
+export const filterUserPlaylists = (playlists = [], filter = 'all') => {
+    const mode = normalizeUserPlaylistFilter(filter)
+    if (mode === 'liked') return playlists.filter((item) => item.category === 'liked' || item.isLiked)
+    if (mode === 'created') return playlists.filter((item) => item.category === 'created' || item.category === 'liked')
+    if (mode === 'collected') return playlists.filter((item) => item.category === 'collected')
+    return playlists
+}
+
+export const map_user_playlist = (playlist = {}) => {
+    const id = text(playlist.id)
+    if (!id) return null
+    const isLiked = Number(playlist.specialType) === 5
+    const category = isLiked ? 'liked' : (playlist.subscribed ? 'collected' : 'created')
+    return {
+        id,
+        title: text(playlist.name) || (isLiked ? '我喜欢的音乐' : '未命名歌单'),
+        author: text(playlist.creator?.nickname),
+        pic: httpsUrl(playlist.coverImgUrl),
+        url: id,
+        trackCount: Number(playlist.trackCount || 0) || 0,
+        category,
+        isLiked,
+        isPrivate: Number(playlist.privacy) === 10,
+        source: 'netease',
+    }
+}
+
+export const get_user_profile = async (cookie = '') => {
+    const accountRes = await fetchNeteaseAccount(cookie)
+    const uid = accountRes.account?.id || accountRes.profile?.userId
+    const [detailSettled, subcountSettled] = await Promise.allSettled([
+        request('POST', `https://music.163.com/weapi/v1/user/detail/${uid}`, {}, { crypto: 'weapi', cookie }),
+        request('POST', 'https://music.163.com/weapi/subcount', {}, { crypto: 'weapi', cookie }),
+    ])
+    const detail = detailSettled.status === 'fulfilled' && Number(detailSettled.value?.code) === 200
+        ? detailSettled.value
+        : null
+    const subcount = subcountSettled.status === 'fulfilled' && Number(subcountSettled.value?.code) === 200
+        ? subcountSettled.value
+        : null
+
+    const profile = detail?.profile || accountRes.profile || {}
+    const vipType = Number(profile.vipType ?? accountRes.profile?.vipType ?? 0) || 0
+    const isSvip = detectSvip(profile, accountRes.profile, accountRes.account)
+    const isVip = isSvip || vipType > 0
+
+    const stats = {}
+    if (detail?.level !== undefined) stats.level = Number(detail.level) || 0
+    if (detail?.listenSongs !== undefined) stats.listenSongs = Number(detail.listenSongs) || 0
+    if (detail?.createDays !== undefined) stats.createDays = Number(detail.createDays) || 0
+    if (profile.follows !== undefined) stats.follows = Number(profile.follows) || 0
+    if (profile.followeds !== undefined) stats.fans = Number(profile.followeds) || 0
+    if (subcount?.createdPlaylistCount !== undefined) {
+        stats.createdPlaylistCount = Number(subcount.createdPlaylistCount) || 0
+    } else if (profile.playlistCount !== undefined) {
+        stats.createdPlaylistCount = Number(profile.playlistCount) || 0
+    }
+    if (subcount?.subPlaylistCount !== undefined) {
+        stats.collectedPlaylistCount = Number(subcount.subPlaylistCount) || 0
+    }
+
+    return {
+        platform: 'netease',
+        userId: String(uid),
+        nickname: text(profile.nickname || accountRes.profile?.nickname) || '网易云用户',
+        avatarUrl: httpsUrl(profile.avatarUrl || accountRes.profile?.avatarUrl),
+        signature: text(profile.signature || accountRes.profile?.signature),
+        vipType,
+        isVip,
+        isSvip,
+        canPlayVip: isVip,
+        canPlaySvip: isSvip,
+        stats,
+    }
+}
+
+export const get_user_playlists = async (filter = '', cookie = '') => {
+    const accountRes = await fetchNeteaseAccount(cookie)
+    const uid = accountRes.account?.id || accountRes.profile?.userId
+    const pageSize = 100
+    const maxPages = 5
+    const items = []
+    const seen = new Set()
+
+    for (let page = 0; page < maxPages; page += 1) {
+        const res = await request(
+            'POST',
+            'https://music.163.com/weapi/user/playlist',
+            {
+                uid,
+                limit: pageSize,
+                offset: page * pageSize,
+                includeVideo: true,
+            },
+            { crypto: 'weapi', cookie }
+        )
+        if (Number(res?.code) === 301) {
+            throw invalidAccountError(res?.message || res?.msg || '网易云账号登录已失效，请重新登录')
+        }
+        if (Number(res?.code) !== 200) {
+            throw new Error(res?.message || res?.msg || `网易云个人歌单接口返回异常 (${res?.code})`)
+        }
+        const batch = Array.isArray(res?.playlist) ? res.playlist : []
+        for (const raw of batch) {
+            const mapped = map_user_playlist(raw)
+            if (mapped && !seen.has(mapped.id)) {
+                seen.add(mapped.id)
+                items.push(mapped)
+            }
+        }
+        if (!res?.more || batch.length < pageSize) break
+    }
+
+    return filterUserPlaylists(items, filter)
+}

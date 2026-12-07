@@ -1,6 +1,8 @@
 import store from './store.js'
 import { validateCookie } from './cookie-validator.js'
 import { refreshTencentCookie, refreshTencentCookieByRefreshToken } from '../providers/tencent/refresh.js'
+import { getKugouCookiePlatform } from '../providers/kugou/index.js'
+import { claimKugouLiteVip, formatKugouLocalDate, refreshKugouToken } from '../providers/kugou/account.js'
 import { lookup as dnsLookup } from 'node:dns/promises'
 import net from 'node:net'
 
@@ -81,6 +83,8 @@ const getPlatformName = (platform) => ({
 
 // QQ musickey 严格 72 小时过期，满 48 小时提前主动续期
 const TENCENT_PROACTIVE_REFRESH_AGE_MS = 48 * 60 * 60 * 1000
+// 酷狗 token 满 12 小时提前主动续期（兼容正版与概念版）
+const KUGOU_PROACTIVE_REFRESH_AGE_MS = 12 * 60 * 60 * 1000
 
 export const isFmPriorityCookie = (cookie, getPriorityId = store.getFmPriorityCookieId.bind(store)) =>
     Boolean(cookie?.fmPriority || getPriorityId(cookie?.platform) === cookie?.id)
@@ -94,6 +98,7 @@ class CookieMonitor {
         this.checkCount = 0
         this.errorCount = 0
         this.refreshingCookies = new Map()
+        this.claimingKugouCookies = new Map()
     }
 
     start() {
@@ -196,6 +201,8 @@ class CookieMonitor {
             let nowCanPlayVip = result.userInfo?.canPlayVip
             const shouldProactiveRefresh = cookie.platform === 'tencent'
                 && this.shouldProactivelyRefreshTencentCookie(cookie)
+            const shouldProactiveRefreshKugou = cookie.platform === 'kugou'
+                && this.shouldProactivelyRefreshKugouCookie(cookie)
 
             // QQ：失效、失去 VIP 能力或临期满 48 小时先尝试自动续期
             if (cookie.platform === 'tencent' && (!nowValid || (wasCanPlayVip === true && nowCanPlayVip === false) || shouldProactiveRefresh)) {
@@ -232,6 +239,76 @@ class CookieMonitor {
                         validationError: result.error
                     }, 'monitor', true, { trusted: true, expectedCookie: checkedCookieValue })
                     return { valid: nowValid, changed: wasValid !== nowValid, refreshed: true }
+                }
+            }
+
+            // 酷狗：失效、失去 VIP 能力或满 12 小时尝试自动续期；概念版有效账号按日自动领取 VIP
+            if (cookie.platform === 'kugou') {
+                let validatedCookieValue = cookie.cookie
+                let refreshedKugou = false
+                if (!nowValid || (wasCanPlayVip === true && nowCanPlayVip === false) || shouldProactiveRefreshKugou) {
+                    const reason = !nowValid
+                        ? 'Token 失效自动续期'
+                        : (wasCanPlayVip === true && nowCanPlayVip === false)
+                            ? 'VIP 能力异常自动续期'
+                            : '定期主动续期'
+                    console.log(`[CookieMonitor] 酷狗 Cookie 触发${reason}: ${cookie.note || cookie.id}`)
+                    const refreshResult = await this.refreshKugouCookie(cookie, { reason })
+                    if (refreshResult.success) {
+                        refreshedKugou = true
+                        const latest = store.getCookie(cookie.id)
+                        if (!latest || latest.cookie !== refreshResult.cookie) {
+                            return { valid: latest?.isValid ?? false, changed: false }
+                        }
+                        validatedCookieValue = latest.cookie
+                        result = await validateCookie(latest.platform, validatedCookieValue)
+                        nowValid = result.valid
+                        nowCanPlayVip = result.userInfo?.canPlayVip
+                    }
+                }
+
+                const latestBeforeClaim = store.getCookie(cookie.id)
+                if (!latestBeforeClaim || latestBeforeClaim.cookie !== validatedCookieValue) {
+                    return { valid: latestBeforeClaim?.isValid ?? false, changed: false }
+                }
+                let claimedKugouVip = false
+
+                if (nowValid && this.shouldAutoClaimKugouVip(latestBeforeClaim)) {
+                    const claimResult = await this.claimKugouVip(latestBeforeClaim, { manual: false })
+                    if (claimResult?.success && !claimResult.skipped) {
+                        claimedKugouVip = true
+                        if (claimResult.cookie) validatedCookieValue = claimResult.cookie
+                        if (claimResult.validation) {
+                            result = claimResult.validation
+                            nowValid = result.valid
+                            nowCanPlayVip = result.userInfo?.canPlayVip
+                        }
+                    }
+                }
+
+                const currentAfterKugou = store.getCookie(cookie.id)
+                if (!currentAfterKugou || currentAfterKugou.cookie !== validatedCookieValue) {
+                    return { valid: currentAfterKugou?.isValid ?? false, changed: false }
+                }
+                const suppressNotifications = isFmPriorityCookie(currentAfterKugou)
+                if (!suppressNotifications && wasValid === true && nowValid === false) {
+                    await this.handleCookieInvalid(currentAfterKugou, result.error)
+                }
+                if (!suppressNotifications && nowValid && nowCanPlayVip === false) {
+                    if (wasCanPlayVip === true) await this.handleVipLost(currentAfterKugou)
+                    else if (wasCanPlayVip === undefined) await this.handleVipUnavailable(currentAfterKugou)
+                }
+                await store.updateCookie(cookie.id, {
+                    isValid: nowValid,
+                    validatedAt: Date.now(),
+                    userInfo: result.userInfo,
+                    validationError: result.error,
+                }, 'monitor', true, { trusted: true, expectedCookie: validatedCookieValue })
+                return {
+                    valid: nowValid,
+                    changed: wasValid !== nowValid,
+                    ...(refreshedKugou ? { refreshed: true } : {}),
+                    ...(claimedKugouVip ? { claimedVip: true } : {}),
                 }
             }
 
@@ -451,6 +528,204 @@ class CookieMonitor {
         }
     }
 
+    hasKugouRefreshCredentials(cookie) {
+        if (!cookie || cookie.platform !== 'kugou') return false
+        const cookieObj = this.parseCookieString(cookie.cookie)
+        return Boolean(cookieObj.token && cookieObj.userid)
+    }
+
+    shouldProactivelyRefreshKugouCookie(cookie, now = Date.now()) {
+        if (!this.hasKugouRefreshCredentials(cookie)) return false
+        const lastRefreshed = Number(cookie.kugouLastRefreshAt || cookie.updatedAt || cookie.createdAt || 0)
+        if (!Number.isFinite(lastRefreshed) || lastRefreshed <= 0) return false
+        return (now - lastRefreshed) >= KUGOU_PROACTIVE_REFRESH_AGE_MS
+    }
+
+    shouldAutoClaimKugouVip(cookie, now = Date.now()) {
+        if (!cookie || cookie.platform !== 'kugou') return false
+        if (store.getMonitorConfig().kugouAutoClaimEnabled === false) return false
+        if (getKugouCookiePlatform(cookie.cookie) !== 'lite') return false
+        return cookie.kugouLastClaimDate !== formatKugouLocalDate(now)
+    }
+
+    async refreshKugouCookie(cookie, options = {}) {
+        const cookieId = cookie?.id
+        if (cookieId && this.refreshingCookies.has(cookieId)) {
+            return await this.refreshingCookies.get(cookieId)
+        }
+        const task = this._executeRefreshKugouCookie(cookie, options)
+        if (cookieId) this.refreshingCookies.set(cookieId, task)
+        try {
+            return await task
+        } finally {
+            if (cookieId && this.refreshingCookies.get(cookieId) === task) {
+                this.refreshingCookies.delete(cookieId)
+            }
+        }
+    }
+
+    async _executeRefreshKugouCookie(cookie, { manual = false, reason = '' } = {}) {
+        try {
+            const current = (cookie?.id && store.getCookie(cookie.id)) || cookie
+            if (!current || current.platform !== 'kugou') {
+                return { success: false, error: '酷狗 Cookie 不存在' }
+            }
+            const refreshResult = await refreshKugouToken(current.cookie)
+            if (!refreshResult.success) {
+                console.error(`[CookieMonitor] 酷狗 Cookie 续期失败: ${refreshResult.error}`)
+                return { success: false, error: refreshResult.error }
+            }
+
+            const now = Date.now()
+            const updateData = {
+                cookie: refreshResult.cookie,
+                isValid: true,
+                validationError: null,
+                validatedAt: now,
+                kugouLastRefreshAt: now,
+            }
+            let validation = null
+            if (manual) {
+                validation = await validateCookie('kugou', refreshResult.cookie)
+                updateData.isValid = validation.valid
+                updateData.userInfo = validation.userInfo
+                updateData.validationError = validation.error
+            }
+
+            await store.updateCookie(current.id, updateData, manual ? 'admin' : 'monitor', true, {
+                trusted: true,
+                expectedCookie: current.cookie,
+            })
+
+            const editionName = refreshResult.kugouPlatform === 'standard' ? '酷狗正版' : '酷狗概念版'
+            const resultText = manual
+                ? `${editionName} Token 手动刷新成功`
+                : reason
+                    ? `${editionName} ${reason}成功`
+                    : `${editionName} Token 自动刷新成功`
+
+            await store.addMonitorLog({
+                type: 'cookie_refreshed',
+                cookieId: current.id,
+                platform: 'kugou',
+                platformName: editionName,
+                note: current.note,
+                result: resultText,
+            })
+
+            if (!manual) {
+                await this.sendWebhookNotification({
+                    event: 'cookie_refreshed',
+                    title: `Cookie自动刷新成功 - ${editionName}`,
+                    message: `平台: ${editionName}\n备注: ${current.note || '无'}\n刷新时间: ${new Date().toLocaleString('zh-CN')}\n状态: ${resultText}\n\n无需手动操作`,
+                    priority: 3,
+                })
+            }
+
+            return {
+                success: true,
+                cookie: refreshResult.cookie,
+                kugouPlatform: refreshResult.kugouPlatform,
+                ...(validation ? { validation } : {}),
+            }
+        } catch (error) {
+            console.error('[CookieMonitor] 刷新酷狗 Cookie 出错:', error.message)
+            return { success: false, error: error.message }
+        }
+    }
+
+    async claimKugouVip(cookie, options = {}) {
+        const cookieId = cookie?.id
+        if (cookieId && this.claimingKugouCookies.has(cookieId)) {
+            return await this.claimingKugouCookies.get(cookieId)
+        }
+        const task = this._executeClaimKugouVip(cookie, options)
+        if (cookieId) this.claimingKugouCookies.set(cookieId, task)
+        try {
+            return await task
+        } finally {
+            if (cookieId && this.claimingKugouCookies.get(cookieId) === task) {
+                this.claimingKugouCookies.delete(cookieId)
+            }
+        }
+    }
+
+    async _executeClaimKugouVip(cookie, { manual = false, force = false } = {}) {
+        try {
+            let current = (cookie?.id && store.getCookie(cookie.id)) || cookie
+            if (!current || current.platform !== 'kugou') {
+                return { success: false, error: '酷狗 Cookie 不存在' }
+            }
+            if (getKugouCookiePlatform(current.cookie) !== 'lite') {
+                return { success: false, error: '仅酷狗概念版（lite）账号支持每日领取概念版 VIP' }
+            }
+
+            const today = formatKugouLocalDate()
+            if (!manual && !force && current.kugouLastClaimDate === today) {
+                return { success: true, skipped: true, message: '今日已领取过概念版 VIP' }
+            }
+
+            let claimResult = await claimKugouLiteVip(current.cookie, { receiveDay: today, upgrade: true })
+            if (claimResult.authExpired) {
+                const refreshed = await this.refreshKugouCookie(current, { reason: '领 VIP 自动续期' })
+                if (refreshed.success) {
+                    current = (cookie?.id && store.getCookie(cookie.id)) || { ...current, cookie: refreshed.cookie }
+                    claimResult = await claimKugouLiteVip(current.cookie, { receiveDay: today, upgrade: true })
+                }
+            }
+
+            const now = Date.now()
+            const nextCookieValue = claimResult.updatedCookie || current.cookie
+            const updateData = {
+                kugouLastClaimAt: now,
+                kugouLastClaimResult: claimResult.message || claimResult.error || '',
+            }
+            if (claimResult.updatedCookie) updateData.cookie = claimResult.updatedCookie
+            if (claimResult.success || claimResult.alreadyClaimed) {
+                updateData.kugouLastClaimDate = today
+            }
+
+            let validation = null
+            if (claimResult.success) {
+                validation = await validateCookie('kugou', nextCookieValue)
+                updateData.isValid = validation.valid
+                updateData.validatedAt = Date.now()
+                updateData.userInfo = validation.userInfo
+                updateData.validationError = validation.error
+            }
+
+            await store.updateCookie(current.id, updateData, manual ? 'admin' : 'monitor', true, {
+                trusted: true,
+                expectedCookie: current.cookie,
+            })
+
+            await store.addMonitorLog({
+                type: 'kugou_vip_claimed',
+                cookieId: current.id,
+                platform: 'kugou',
+                platformName: '酷狗概念版',
+                note: current.note,
+                success: claimResult.success,
+                result: claimResult.message || claimResult.error || '',
+            })
+
+            return {
+                success: claimResult.success,
+                alreadyClaimed: claimResult.alreadyClaimed,
+                cookie: nextCookieValue,
+                message: claimResult.message,
+                error: claimResult.error,
+                kugouLastClaimDate: updateData.kugouLastClaimDate || current.kugouLastClaimDate || '',
+                kugouLastClaimAt: now,
+                kugouLastClaimResult: updateData.kugouLastClaimResult,
+                ...(validation ? { validation } : {}),
+            }
+        } catch (error) {
+            console.error('[CookieMonitor] 酷狗概念版领取 VIP 出错:', error.message)
+            return { success: false, error: error.message }
+        }
+    }
+
     mergeCookieString(originalCookie, newCookie) {
         const original = this.parseCookieString(originalCookie)
         const updated = this.parseCookieString(newCookie)
@@ -588,6 +863,7 @@ class CookieMonitor {
             isRunning: this.isRunning,
             enabled: config.enabled,
             interval: config.interval,
+            kugouAutoClaimEnabled: config.kugouAutoClaimEnabled !== false,
             lastCheckTime: this.lastCheckTime,
             checkCount: this.checkCount,
             errorCount: this.errorCount,

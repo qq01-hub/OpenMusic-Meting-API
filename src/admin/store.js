@@ -2,6 +2,7 @@ import { get_runtime } from '../util.js'
 import { validateCookie as validateCookieOnline } from './cookie-validator.js'
 import config from '../config.js'
 import { getQualityRequirement, isValidQuality } from '../quality.js'
+import { getKugouCookiePlatform } from '../providers/kugou/index.js'
 
 const runtime = get_runtime()
 
@@ -52,9 +53,18 @@ const API_LOG_CATEGORIES = {
 const getCookieAccountIdentity = (cookie) => {
     if (!cookie) return ''
     const normalize = value => String(value || '').trim().replace(/^o/i, '')
+    const cookieStr = String(cookie.cookie || '')
+    if (cookie.platform === 'kugou') {
+        const edition = cookie.userInfo?.kugouPlatform || getKugouCookiePlatform(cookieStr)
+        let uid = normalize(cookie.userInfo?.userId)
+        if (!uid && cookieStr) {
+            const match = cookieStr.match(/(?:^|;)\s*userid=([^;]+)/i)
+            uid = normalize(match?.[1])
+        }
+        return uid ? `kugou:${edition}:uid:${uid}` : ''
+    }
     const userId = normalize(cookie.userInfo?.userId)
     if (userId) return `${cookie.platform || ''}:uid:${userId}`
-    const cookieStr = String(cookie.cookie || '')
     if (cookie.platform === 'tencent' && cookieStr) {
         for (const item of cookieStr.split(';')) {
             const idx = item.indexOf('=')
@@ -107,6 +117,7 @@ const ALLOWED_INTERNAL_COOKIE_FIELDS = new Set([
     'refreshToken', 'urlErrorCount', 'lastFailedSongmid', 'tencentVerificationSongmid',
     'tencentCooldownUntil', 'tencentSliderCount', 'fmErrorCount', 'fmCooldownUntil',
     'fmSuccessCount', 'requestSuccessCount', 'source', 'contributionKey', 'providerName', 'contributionToken',
+    'kugouLastRefreshAt', 'kugouLastClaimDate', 'kugouLastClaimAt', 'kugouLastClaimResult',
 ])
 
 const safeEqualString = (left, right) => {
@@ -2020,6 +2031,7 @@ class DataStore {
             webhookUrl: this.config.webhookUrl || null,
             monitorEnabled: this.config.monitorEnabled || false,
             monitorInterval: this.config.monitorInterval || 60,
+            kugouAutoClaimEnabled: this.config.kugouAutoClaimEnabled !== false,
             qishuiSignerUrl: this.config.qishuiSignerUrl || null,
             loudnessServiceUrl: this.config.loudnessServiceUrl || null,
             fmPriorityCookieIds: { ...(this.config.fmPriorityCookieIds || {}) },
@@ -2141,13 +2153,17 @@ class DataStore {
     getMonitorConfig() {
         return {
             enabled: this.config.monitorEnabled || false,
-            interval: this.config.monitorInterval || 60
+            interval: this.config.monitorInterval || 60,
+            kugouAutoClaimEnabled: this.config.kugouAutoClaimEnabled !== false,
         }
     }
 
     async setMonitorConfig(config, operator = 'system') {
         if (config.enabled !== undefined) {
             this.config.monitorEnabled = config.enabled
+        }
+        if (config.kugouAutoClaimEnabled !== undefined) {
+            this.config.kugouAutoClaimEnabled = Boolean(config.kugouAutoClaimEnabled)
         }
         if (config.interval !== undefined) {
             const interval = parseInt(config.interval)
@@ -2160,7 +2176,7 @@ class DataStore {
             this.config.monitorInterval = interval
         }
         
-        await this.addLog('monitor_update', `更新监测配置: 启用=${this.config.monitorEnabled}, 间隔=${this.config.monitorInterval}分钟`, operator)
+        await this.addLog('monitor_update', `更新监测配置: 启用=${this.config.monitorEnabled}, 间隔=${this.config.monitorInterval}分钟, 酷狗概念版自动领VIP=${this.config.kugouAutoClaimEnabled !== false}`, operator)
         await this.saveToFile(['config', 'logs'])
         
         return { success: true, data: this.getMonitorConfig() }

@@ -87,6 +87,24 @@ export const normalizeDuration = (value) => {
     return Math.round(duration)
 }
 
+export const TARGET_LOUDNESS_LUFS = -18
+
+const round4 = (value) => Math.round(value * 10000) / 10000
+
+/** 将平台提供的歌曲绝对响度（LUFS，如酷狗 volume、汽水 video_model.volume.loudness）换算为相对目标响度的增益修正值（dB）。 */
+export const lufsToReplayGain = (rawLufs, targetLufs = TARGET_LOUDNESS_LUFS) => {
+    const lufs = finiteNumber(rawLufs)
+    if (lufs === undefined || lufs <= -70 || lufs >= 0) return undefined
+    return round4(targetLufs - lufs)
+}
+
+/** 将 True Peak 的 dBFS 值（如酷狗 volume_peak）换算为线性峰值（0 ~ 1+），对齐 QQ/网易云/汽水。 */
+export const dbfsToLinearPeak = (rawPeakDbfs) => {
+    const dbfs = finiteNumber(rawPeakDbfs)
+    if (dbfs === undefined || dbfs <= -120 || dbfs > 20) return undefined
+    return round4(10 ** (dbfs / 20))
+}
+
 export const normalizeLoudness = (raw) => {
     if (!raw || typeof raw !== 'object') return undefined
     const loudness = {}

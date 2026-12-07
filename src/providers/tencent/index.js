@@ -4,8 +4,9 @@ import { get_lyric } from "./lyric.js"
 import { get_search_songs } from "./search.js"
 import { get_search_playlists } from "./search_playlist.js"
 import { get_personal_fm } from "./personal_fm.js"
+import { get_user_profile, get_user_playlists } from "./user.js"
 
-const support_type = ['url', 'pic', 'lrc', 'song', 'playlist', 'search', 'search_playlist', 'fm']
+const support_type = ['url', 'pic', 'lrc', 'song', 'playlist', 'search', 'search_playlist', 'fm', 'user_profile', 'user_playlist']
 
 const handle = async (type, id, cookie = '', options = {}) => {
     let result;
@@ -33,6 +34,12 @@ const handle = async (type, id, cookie = '', options = {}) => {
             break
         case 'fm':
             result = await get_personal_fm(id, cookie)
+            break
+        case 'user_profile':
+            result = await get_user_profile(cookie)
+            break
+        case 'user_playlist':
+            result = await get_user_playlists(id, cookie)
             break
         default:
             return -1;

@@ -9,6 +9,7 @@ import { createTencentQrSession, checkTencentQrSession } from '../providers/tenc
 import { get_song_url, getTencentVerification } from '../providers/tencent/song.js'
 import { startTencentVerification, getTencentVerificationFrame, sendTencentVerificationPointer, closeTencentVerification } from '../providers/tencent/verification.js'
 import { createKugouQrSession, checkKugouQrSession } from '../providers/kugou/qr_login.js'
+import { getKugouCookiePlatform, normalizeKugouPlatform, withKugouCookiePlatform } from '../providers/kugou/index.js'
 import Providers from '../providers/index.js'
 import { format as lyricFormat, get_url } from '../util.js'
 import { wrapQishuiPlayPayload } from '../providers/qishui/audio.js'
@@ -47,7 +48,7 @@ const qishuiVerifyAuth = async (c, next) => {
 }
 
 const formatCookieForDisplay = (cookie) => {
-    const { id, platform, createdAt, updatedAt, createdBy, isActive, isValid, validatedAt, userInfo, validationError, urlErrorCount, tencentSliderCount, requestSuccessCount, fmSuccessCount } = cookie
+    const { id, platform, createdAt, updatedAt, createdBy, isActive, isValid, validatedAt, userInfo, validationError, urlErrorCount, tencentSliderCount, requestSuccessCount, fmSuccessCount, kugouLastRefreshAt, kugouLastClaimDate, kugouLastClaimAt, kugouLastClaimResult } = cookie
     const legacyContribution = String(cookie.note || '').startsWith('contribution:')
     const providerName = String(cookie.providerName || cookie.createdBy || '').trim()
     const note = legacyContribution ? `首页共享 · ${providerName || '匿名用户'}` : cookie.note
@@ -55,6 +56,9 @@ const formatCookieForDisplay = (cookie) => {
     if (cookiePreview.length > 50) {
         cookiePreview = cookiePreview.substring(0, 50) + '...'
     }
+    const kugouPlatform = platform === 'kugou'
+        ? (userInfo?.kugouPlatform || getKugouCookiePlatform(cookie?.cookie || ''))
+        : undefined
     return {
         id, platform, cookiePreview, note, providerName, source: cookie.source || (legacyContribution ? 'contribution' : 'admin'),
         createdAt, updatedAt, createdBy, isActive, isValid, validatedAt, userInfo, validationError, urlErrorCount: urlErrorCount || 0,
@@ -62,6 +66,11 @@ const formatCookieForDisplay = (cookie) => {
         requestSuccessCount: Number(requestSuccessCount) || 0,
         fmSuccessCount: Number(fmSuccessCount) || 0,
         fmPriority: store.getFmPriorityCookieId(platform) === id,
+        ...(kugouPlatform ? { kugouPlatform } : {}),
+        ...(kugouLastRefreshAt ? { kugouLastRefreshAt } : {}),
+        ...(kugouLastClaimDate ? { kugouLastClaimDate } : {}),
+        ...(kugouLastClaimAt ? { kugouLastClaimAt } : {}),
+        ...(kugouLastClaimResult ? { kugouLastClaimResult } : {}),
     }
 }
 
@@ -256,7 +265,11 @@ export const adminRoutes = (app) => {
 
     app.post('/admin/cookies', authMiddleware, adminMiddleware, async (c) => {
         const body = await c.req.json()
-        const { platform, cookie, note, skipValidation } = body
+        const { platform, note, skipValidation, kugouPlatform } = body
+        let cookie = body.cookie
+        if (platform === 'kugou' && typeof cookie === 'string' && normalizeKugouPlatform(kugouPlatform)) {
+            cookie = withKugouCookiePlatform(cookie, kugouPlatform)
+        }
         const username = c.get('username')
         
         const result = await store.addCookie(platform, cookie, note, username, skipValidation)
@@ -272,9 +285,18 @@ export const adminRoutes = (app) => {
         const id = c.req.param('id')
         const body = await c.req.json()
         const username = c.get('username')
-        const { skipValidation, cookie, note, isActive } = body || {}
+        const { skipValidation, cookie, note, isActive, kugouPlatform } = body || {}
+        const existing = store.getCookie(id)
         const updates = {}
-        if (cookie !== undefined) updates.cookie = cookie
+        const normalizedKugou = normalizeKugouPlatform(kugouPlatform)
+        if (cookie !== undefined) {
+            updates.cookie = (existing?.platform === 'kugou' && typeof cookie === 'string' && normalizedKugou)
+                ? withKugouCookiePlatform(cookie, normalizedKugou)
+                : cookie
+        } else if (existing?.platform === 'kugou' && normalizedKugou) {
+            const nextCookie = withKugouCookiePlatform(existing.cookie, normalizedKugou)
+            if (nextCookie !== existing.cookie) updates.cookie = nextCookie
+        }
         if (note !== undefined) updates.note = note
         if (isActive !== undefined) updates.isActive = Boolean(isActive)
         
@@ -319,16 +341,21 @@ export const adminRoutes = (app) => {
         if (!cookie) {
             return c.json({ success: false, error: 'Cookie不存在' }, 404)
         }
-        if (cookie.platform !== 'tencent') {
-            return c.json({ success: false, error: '仅支持QQ音乐Cookie刷新' }, 400)
+        if (!['tencent', 'kugou'].includes(cookie.platform)) {
+            return c.json({ success: false, error: '仅支持QQ音乐与酷狗音乐Cookie刷新' }, 400)
         }
 
-        const refreshResult = await cookieMonitor.refreshTencentCookie(cookie, { manual: true })
+        const refreshResult = cookie.platform === 'tencent'
+            ? await cookieMonitor.refreshTencentCookie(cookie, { manual: true })
+            : await cookieMonitor.refreshKugouCookie(cookie, { manual: true })
         if (refreshResult.success) {
             return c.json({
                 success: true,
-                message: 'Cookie刷新成功',
-                data: { id: cookie.id }
+                message: cookie.platform === 'kugou' ? '酷狗 Token 刷新成功' : 'Cookie刷新成功',
+                data: {
+                    id: cookie.id,
+                    ...(refreshResult.kugouPlatform ? { kugouPlatform: refreshResult.kugouPlatform } : {}),
+                }
             })
         }
         return c.json({
@@ -337,12 +364,46 @@ export const adminRoutes = (app) => {
         }, 400)
     })
 
+    app.post('/admin/cookies/:id/claim-vip', authMiddleware, adminMiddleware, async (c) => {
+        const id = c.req.param('id')
+        const cookie = store.getCookie(id)
+        if (!cookie) {
+            return c.json({ success: false, error: 'Cookie不存在' }, 404)
+        }
+        if (cookie.platform !== 'kugou') {
+            return c.json({ success: false, error: '仅支持酷狗概念版账号领取每日 VIP' }, 400)
+        }
+        const claimResult = await cookieMonitor.claimKugouVip(cookie, { manual: true, force: true })
+        if (claimResult.success) {
+            return c.json({
+                success: true,
+                message: claimResult.message || '概念版 VIP 领取成功',
+                data: {
+                    id: cookie.id,
+                    alreadyClaimed: Boolean(claimResult.alreadyClaimed),
+                    kugouLastClaimDate: claimResult.kugouLastClaimDate || '',
+                    kugouLastClaimAt: claimResult.kugouLastClaimAt || Date.now(),
+                    kugouLastClaimResult: claimResult.kugouLastClaimResult || '',
+                    userInfo: claimResult.validation?.userInfo || null,
+                },
+            })
+        }
+        return c.json({
+            success: false,
+            error: claimResult.error || claimResult.message || '概念版 VIP 领取失败',
+        }, 400)
+    })
+
     app.post('/admin/cookies/validate', authMiddleware, adminMiddleware, async (c) => {
         const body = await c.req.json()
-        const { platform, cookie } = body
+        const { platform, kugouPlatform } = body
+        let cookie = body.cookie
         
         if (!platform || !cookie) {
             return c.json({ success: false, error: '平台和Cookie数据不能为空' }, 400)
+        }
+        if (platform === 'kugou' && typeof cookie === 'string' && normalizeKugouPlatform(kugouPlatform)) {
+            cookie = withKugouCookiePlatform(cookie, kugouPlatform)
         }
         
         const result = await validateCookie(platform, cookie)
@@ -356,7 +417,7 @@ export const adminRoutes = (app) => {
             const data = platform === 'qishui' ? await createQishuiQr()
                 : platform === 'netease' ? await createNeteaseQrSession()
                     : platform === 'tencent' ? await createTencentQrSession()
-                        : platform === 'kugou' ? await createKugouQrSession() : null
+                        : platform === 'kugou' ? await createKugouQrSession({ edition: body.kugouPlatform || body.edition }) : null
             if (!data) return c.json({ success: false, error: '不支持的扫码平台' }, 400)
             return c.json({ success: true, data })
         } catch (error) {

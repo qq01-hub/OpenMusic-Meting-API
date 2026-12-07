@@ -140,8 +140,14 @@ describe('kugou provider contract', () => {
     expect(getKugouActualQuality({ bitRate: 128000, extName: 'mp3', fileSize: 4_162_655 })).toMatchObject({ name: '标准' })
   })
 
-  it('uses the reference personal FM endpoint request shape', async () => {
-    const { buildKugouFmRequest } = await import('./index.js')
+  it('distinguishes Hi-Res FLAC from CD-quality FLAC when upstream omits bitRate', async () => {
+    const { getKugouActualQuality } = await import('./index.js')
+    expect(getKugouActualQuality({ bitRate: 0, extName: 'flac', fileSize: 31_633_244, timeLength: 269 })).toMatchObject({ name: '无损' })
+    expect(getKugouActualQuality({ bitRate: 0, extName: 'flac', fileSize: 55_397_039, timeLength: 269 })).toMatchObject({ name: 'Hi-Res音质' })
+  })
+
+  it('uses the reference personal FM endpoint request shape for both lite and standard accounts', async () => {
+    const { buildKugouFmRequest, withKugouCookiePlatform, getKugouCookiePlatform } = await import('./index.js')
     const request = buildKugouFmRequest({ userid: '42', token: 'token-1', vip_type: '1', KUGOU_API_MID: 'mid-1' }, 1700000000000)
     expect(request).toMatchObject({
       path: '/v2/personal_recommend',
@@ -150,6 +156,14 @@ describe('kugou provider contract', () => {
       body: expect.objectContaining({ appid: 3116, clientver: 11440, clienttime: 1700000000000, userid: '42', kguid: '42', token: 'token-1', vip_type: '1' }),
     })
     expect(request.body.key).toHaveLength(32)
+
+    const stdRequest = buildKugouFmRequest({ KUGOU_API_PLATFORM: 'standard', userid: '42', token: 'token-std', KUGOU_API_MID: 'mid-1' }, 1700000000000)
+    expect(stdRequest.body).toMatchObject({ appid: 1005, clientver: 20489, userid: '42', token: 'token-std' })
+    expect(stdRequest.body.key).not.toBe(request.body.key)
+
+    expect(withKugouCookiePlatform('token=a; userid=1; kg_platform=lite', 'standard')).toBe('token=a; userid=1; KUGOU_API_PLATFORM=standard')
+    expect(getKugouCookiePlatform('token=a; userid=1; KUGOU_API_PLATFORM=standard')).toBe('standard')
+    expect(getKugouCookiePlatform('token=a; userid=1')).toBe('lite')
   })
 
   it('uses media metadata instead of a requested master flag on a downgraded response', async () => {
@@ -173,9 +187,14 @@ describe('kugou provider contract', () => {
     expect(getKugouQuality('viper_hifi')).toMatchObject({ request: 'viper_hifi', name: '蝰蛇HiFi音质' })
   })
 
-  it('maps Kugou volume metadata to the shared loudness shape', async () => {
+  it('converts Kugou LUFS volume and dBFS peak to unified -18 LUFS gain and linear peak', async () => {
     const { mapKugouLoudness } = await import('./index.js')
-    expect(mapKugouLoudness({ volume: -10.1, volume_peak: 1.6, volume_gain: 0 })).toEqual({ gain: -10.1, peak: 1.6 })
+    // 响度高的流行歌（-10.4 LUFS, -0.1 dBFS）→ 衰减 -7.6 dB，线性峰值 0.9886
+    expect(mapKugouLoudness({ volume: -10.4, volume_peak: -0.1, volume_gain: 0 })).toEqual({ gain: -7.6, peak: 0.9886 })
+    // 安静的钢琴曲（-20.3 LUFS, -5.4 dBFS）→ 正增益 +2.3 dB，线性峰值 0.537
+    expect(mapKugouLoudness({ volume: -20.3, volume_peak: -5.4, volume_gain: 3.3 })).toEqual({ gain: 2.3, peak: 0.537 })
+    // 未分析占位（0 / 0）不返回伪造响度
+    expect(mapKugouLoudness({ volume: 0, volume_peak: 0 })).toBeUndefined()
   })
 
   it('uses the API cookie device identity in Android request parameters', () => {

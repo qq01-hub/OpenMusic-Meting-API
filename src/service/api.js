@@ -13,6 +13,7 @@ import { createTencentFmLogger } from './tencent-fm-log.js'
 import cookieMonitor from '../admin/cookie-monitor.js'
 
 const MAX_URL_FAILOVER_RETRIES = 3
+const USER_SCOPED_TYPES = new Set(['user_profile', 'user_playlist'])
 const tencentFmQueues = new Map()
 
 const runTencentFmSerialized = async (cookieId, task) => {
@@ -83,6 +84,12 @@ export default async (ctx) => {
 
     let cookie = explicitCookie
     let storedCookie = null
+    const isUserScoped = USER_SCOPED_TYPES.has(type)
+
+    if (isUserScoped && !explicitCookie) {
+        ctx.status(400)
+        return ctx.json({ success: false, error: '个人信息与个人歌单接口必须提供 X-OpenMusic-Cookie', code: 'MUSIC_COOKIE_REQUIRED' })
+    }
 
     // 显式 Cookie 始终优先；没有显式 Cookie 时才应用 FM 优先账号策略。
     if (!explicitCookie) {
@@ -275,6 +282,10 @@ export default async (ctx) => {
                 platform: server,
                 error: failure.error,
             })
+            ctx.status(status)
+            return ctx.json(failure)
+        } else if (isUserScoped) {
+            const { status, ...failure } = musicFailure(error, server)
             ctx.status(status)
             return ctx.json(failure)
         } else {
@@ -499,6 +510,10 @@ export default async (ctx) => {
         return ctx.text(lyricFormat(data.lyric, data.tlyric || ''))
     }
 
+    if (type === 'user_profile') {
+        return ctx.json(data)
+    }
+
 
     return ctx.json(data.map(x => {
         for (let i of ['url', 'pic', 'lrc']) {
@@ -510,7 +525,7 @@ export default async (ctx) => {
                 const redirectParam = i === 'url' ? '&redirect=1' : ''
                 let linkType = i
                 if (i === 'url') {
-                    if (type === 'search_playlist') linkType = 'playlist'
+                    if (type === 'search_playlist' || type === 'user_playlist') linkType = 'playlist'
                     else if (type === 'dj_hot' || type === 'dj_detail' || type === 'search_dj') linkType = 'dj'
                 }
                 x[i] = `${get_url(ctx)}?server=${server}&type=${linkType}&id=${_}${qualityParam}${fmParam}${redirectParam}`

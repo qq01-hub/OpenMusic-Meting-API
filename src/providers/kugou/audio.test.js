@@ -294,4 +294,43 @@ describe('kugou audio requests', () => {
 
     expect(await provider.handle('url', 'ABCDEF')).toMatchObject({ url: 'https://audio.example/valid-host.mp3' })
   })
+
+  it('uses /v6/priv_url fallback for lite accounts with vip_token when /v5/url and Auth miss', async () => {
+    const fetchMock = vi.fn(async (url, options) => {
+      if (url.pathname === '/v5/url') return response({ status: 3, url: [] })
+      if (url.pathname === '/v1/user_verify') return response({ status: 0, msg: 'no auth' })
+      if (url.pathname === '/v6/priv_url') {
+        expect(options.headers['x-router']).toBe('tracker.kugou.com')
+        const body = JSON.parse(options.body)
+        expect(body.tracker_param.viptoken).toBe('concept-vip-token')
+        expect(body.tracker_param.pid).toBe('411')
+        return response({
+          status: 1,
+          data: [{
+            info: {
+              quality: 'flac',
+              extName: 'flac',
+              bitRate: 960000,
+              tracker_url: ['https://audio.example/concept-priv.flac'],
+              timeLength: 210,
+            },
+          }],
+        })
+      }
+      throw new Error(`Unexpected path ${url.pathname}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    expect(await provider.handle(
+      'url',
+      'ABCDEF,123',
+      'KUGOU_API_PLATFORM=lite;token=lite-token;userid=42;vip_token=concept-vip-token;dfid=registered-dfid',
+      { quality: 'flac' },
+    )).toMatchObject({
+      url: 'https://audio.example/concept-priv.flac',
+      quality: '无损',
+      duration: 210,
+    })
+    expect(fetchMock.mock.calls.map(([u]) => u.pathname)).toEqual(['/v5/url', '/v1/user_verify', '/v6/priv_url'])
+  })
 })

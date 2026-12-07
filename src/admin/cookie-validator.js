@@ -1,6 +1,7 @@
 import { request } from '../providers/netease/util.js'
 import { changeUrlQuery } from '../providers/tencent/util.js'
 import { getVipLoginInfo } from '../providers/tencent/qr_login.js'
+import { extractTencentHomepageProfile, stripTencentNumericUin } from '../providers/tencent/user.js'
 
 const detectSvip = (...sources) => sources.some((source) => {
     if (!source || typeof source !== 'object') return false
@@ -15,7 +16,9 @@ const detectSvip = (...sources) => sources.some((source) => {
         || ['svip', 'supervip'].includes(String(source.vipStage || source.vip_stage || source.vipLevelName || source.vip_level_name || '').toLowerCase().replace(/[ _-]/g, ''))
 })
 import { getQishuiProfile } from '../providers/qishui/index.js'
-import { isKugouMembershipRequestParamError, mapKugouMembership, parseKugouCookie, requestKugou } from '../providers/kugou/index.js'
+import { isKugouMembershipRequestParamError, mapKugouMembership, parseKugouCookie, requestKugou, resolveKugouProfile } from '../providers/kugou/index.js'
+import { prepareKugouAudioCookie, registerKugouDevice } from '../providers/kugou/device.js'
+import { fetchKugouUserDetail } from '../providers/kugou/account.js'
 
 const parseCookieString = (cookieString) => {
     if (!cookieString) return {}
@@ -279,19 +282,26 @@ export const validateTencentCookie = async (cookieString) => {
         }
 
         const membership = await getTencentMembership(cookie)
+        const numericUin = stripTencentNumericUin(uin)
         const data = {
             data: JSON.stringify({
                 comm: {
-                    ct: 19,
-                    cv: 0,
-                    uin: uin,
+                    ct: 11,
+                    cv: 14090008,
+                    uin: numericUin || uin,
                     format: 'json',
-                    authst: qqmusic_key
+                    authst: qqmusic_key,
+                    tmeLoginType: Number(cookie.tmeLoginType || cookie.login_type || 2) || 2,
                 },
                 req_0: {
                     module: 'music.UserInfoSvr',
                     method: 'GetUserInfo',
                     param: {}
+                },
+                homepage: {
+                    module: 'music.UnifiedHomepage.UnifiedHomepageSrv',
+                    method: 'GetHomepageHeader',
+                    param: { uin: cookie.euin || numericUin || uin, IsQueryTabDetail: 0 }
                 }
             })
         }
@@ -306,6 +316,9 @@ export const validateTencentCookie = async (cookieString) => {
             },
         })
         const result = await res.json()
+        const homepageProfile = result.homepage?.code === 0
+            ? extractTencentHomepageProfile(result.homepage.data)
+            : null
 
         if (result.req_0 && result.req_0.code === 0) {
             const userInfo = result.req_0.data
@@ -318,8 +331,8 @@ export const validateTencentCookie = async (cookieString) => {
                 error: null,
                 userInfo: {
                     userId: userInfo?.uin || uin,
-                    nickname: userInfo?.nick || 'QQ用户',
-                    avatarUrl: userInfo?.headpic || '',
+                    nickname: userInfo?.nick || homepageProfile?.nickname || 'QQ用户',
+                    avatarUrl: userInfo?.headpic || homepageProfile?.avatarUrl || '',
                     vipType: membership?.vipType || userInfo?.vip || 0,
                     isVip: isVip,
                     isSvip,
@@ -339,8 +352,8 @@ export const validateTencentCookie = async (cookieString) => {
                 error: null,
                 userInfo: {
                     userId: uin,
-                    nickname: 'QQ用户',
-                    avatarUrl: '',
+                    nickname: homepageProfile?.nickname || 'QQ用户',
+                    avatarUrl: homepageProfile?.avatarUrl || '',
                     vipType: membership.vipType,
                     isVip: membership.isVip,
                     isSvip: membership.isSvip,
@@ -363,8 +376,8 @@ export const validateTencentCookie = async (cookieString) => {
                 error: null,
                 userInfo: {
                     userId: uin,
-                    nickname: 'QQ用户',
-                    avatarUrl: '',
+                    nickname: homepageProfile?.nickname || 'QQ用户',
+                    avatarUrl: homepageProfile?.avatarUrl || '',
                     vipType: membership?.vipType || 0,
                     isVip: false,
                     isSvip: false,
@@ -393,19 +406,40 @@ export const validateKugouCookie = async (cookieString) => {
         }
     }
 
+    const profile = resolveKugouProfile(cookie)
+    let activeCookie = prepareKugouAudioCookie({ ...cookie, __raw: cookieString }, profile)
+    let registrationAttempted = false
+    const withDeviceRegistration = async (operation) => {
+        try {
+            return await operation(activeCookie)
+        } catch (error) {
+            const dfid = String(activeCookie.dfid || activeCookie.kg_dfid || '').trim()
+            if (Number(error?.code || error?.error_code) !== 20028 || (dfid && dfid !== '-') || registrationAttempted) throw error
+            registrationAttempted = true
+            try {
+                activeCookie = await registerKugouDevice(activeCookie, profile, requestKugou)
+            } catch {
+                throw error
+            }
+            return operation(activeCookie)
+        }
+    }
+
     try {
-        const verification = await requestKugou('/v1/user_verify', {
-            base: 'https://trackercdngz.kugou.com',
+        const verification = await withDeviceRegistration((targetCookie) => requestKugou('/v1/user_verify', {
             params: { module_id: 51 },
-            cookie: { ...cookie, __raw: cookieString },
-        })
+            cookie: targetCookie,
+            profile,
+            headers: { 'x-router': 'trackercdngz.kugou.com' },
+        }))
         if (Number(verification?.status) !== 1 || !verification?.data?.auth) {
             return { valid: false, error: '酷狗登录校验未通过，请重新扫码登录', userInfo: null }
         }
     } catch (error) {
+        const code = Number(error?.code || error?.error_code)
         return {
             valid: false,
-            error: Number(error.code) === 35005
+            error: (code === 35005 || code === 20018)
                 ? '酷狗 token 已失效，请重新扫码登录后再验证'
                 : `酷狗登录校验失败: ${error.message}`,
             userInfo: null,
@@ -413,24 +447,33 @@ export const validateKugouCookie = async (cookieString) => {
     }
 
     try {
-        const result = await requestKugou('/v1/get_union_vip', {
+        const result = await withDeviceRegistration((targetCookie) => requestKugou('/v1/get_union_vip', {
             base: 'https://kugouvip.kugou.com',
             params: { busi_type: 'concept' },
-            cookie: { ...cookie, __raw: cookieString },
-        })
-        if (Number(result?.status) === 0 || Number(result?.error_code) !== 0 && result?.error_code !== undefined) {
+            cookie: targetCookie,
+            profile,
+        }))
+        if (Number(result?.status) === 0 || (Number(result?.error_code) !== 0 && result?.error_code !== undefined)) {
             return { valid: false, error: result?.error || result?.msg || '酷狗 Cookie 已过期或无效', userInfo: null }
         }
 
-        const membership = mapKugouMembership(result, cookie)
-        const profile = result?.data?.user || result?.data?.userinfo || result?.data || result || {}
+        const membership = mapKugouMembership(result, activeCookie)
+        const profileData = result?.data?.user || result?.data?.userinfo || result?.data || result || {}
+        let nickname = profileData.nickname || profileData.nick_name || ''
+        let avatarUrl = profileData.avatar || profileData.avatar_url || profileData.headimg || ''
+        if (!nickname) {
+            const detail = await fetchKugouUserDetail(activeCookie, profile)
+            if (detail?.nickname) nickname = detail.nickname
+            if (!avatarUrl && detail?.avatarUrl) avatarUrl = detail.avatarUrl
+        }
         return {
             valid: true,
             error: null,
             userInfo: {
-                userId: profile.userid || profile.user_id || cookie.userid,
-                nickname: profile.nickname || profile.nick_name || '酷狗用户',
-                avatarUrl: profile.avatar || profile.avatar_url || profile.headimg || '',
+                userId: profileData.userid || profileData.user_id || cookie.userid,
+                nickname: nickname || '酷狗用户',
+                avatarUrl,
+                kugouPlatform: profile.name,
                 ...membership,
             },
         }
@@ -443,6 +486,7 @@ export const validateKugouCookie = async (cookieString) => {
                     userId: cookie.userid,
                     nickname: '酷狗用户',
                     avatarUrl: '',
+                    kugouPlatform: profile.name,
                     vipType: 0,
                     isVip: false,
                     isSvip: false,

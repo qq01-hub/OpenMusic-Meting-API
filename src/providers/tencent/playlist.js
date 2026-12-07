@@ -1,18 +1,7 @@
 import config from "../../config.js"
 import { get_song_url } from "./song.js"
 import { changeUrlQuery } from "./util.js"
-
-const parseCookieString = (cookieString) => {
-    if (!cookieString) return {}
-    const cookies = {}
-    cookieString.split(';').forEach(item => {
-        const [key, value] = item.trim().split('=')
-        if (key && value) {
-            cookies[key] = value
-        }
-    })
-    return cookies
-}
+import { parseTencentCookie, postTencentMusicu, resolveTencentEuin, TENCENT_AUTH_INVALID_CODES, verifyTencentSession } from "./user.js"
 
 const map_song = (song) => {
     const songmid = song.songmid || song.mid
@@ -30,7 +19,7 @@ const map_song = (song) => {
 }
 
 /** 旧接口：部分歌单因隐私设置返回 subcode=4000 且无 cdlist */
-const get_playlist_legacy = async (id, uin) => {
+const get_playlist_legacy = async (id, uin, cookie = '') => {
     const data = {
         type: 1,
         utf8: 1,
@@ -41,6 +30,7 @@ const get_playlist_legacy = async (id, uin) => {
 
     const headers = {
         Referer: 'https://y.qq.com/n/yqq/playlist',
+        ...(cookie ? { Cookie: cookie } : {}),
     }
 
     const url = changeUrlQuery(data, 'http://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg')
@@ -48,8 +38,59 @@ const get_playlist_legacy = async (id, uin) => {
     return result?.cdlist?.[0]?.songlist || null
 }
 
+/** 鉴权歌单接口：支持个人私密歌单及 dirid=201「我喜欢」 */
+const get_playlist_authenticated = async ({ disstid = 0, dirid = 0, encHostUin = '' }, cookie = '') => {
+    const auth = parseTencentCookie(cookie)
+    if (!auth.numUin || !auth.musickey) return null
+
+    const pageSize = 1000
+    const songs = []
+    let songBegin = 0
+    let total = Infinity
+
+    while (songBegin < total) {
+        const param = {
+            disstid,
+            dirid,
+            tag: true,
+            song_begin: songBegin,
+            song_num: pageSize,
+            userinfo: true,
+            orderlist: true,
+            onlysonglist: false,
+            ...(encHostUin ? { enc_host_uin: encHostUin } : {}),
+        }
+        const result = await postTencentMusicu({
+            req_1: {
+                module: 'music.srfDissInfo.DissInfo',
+                method: 'CgiGetDiss',
+                param,
+            },
+        }, auth, cookie)
+
+        const reqCode = Number(result?.req_1?.code ?? -1)
+        if (TENCENT_AUTH_INVALID_CODES.has(reqCode)) {
+            throw Object.assign(new Error('QQ 音乐账号登录已失效，请重新登录'), { code: 'MUSIC_ACCOUNT_INVALID' })
+        }
+        if (result?.code !== 0 || reqCode !== 0) {
+            return null
+        }
+
+        const data = result.req_1.data || {}
+        const list = data.songlist || []
+        songs.push(...list)
+
+        total = data.total_song_num ?? data.dirinfo?.songnum ?? data.songnum ?? songs.length
+        if (!list.length) break
+        songBegin += list.length
+        if (list.length < pageSize) break
+    }
+
+    return songs
+}
+
 /** 新接口：绕过旧接口隐私限制 */
-const get_playlist_dissinfo = async (id, uin) => {
+const get_playlist_dissinfo = async (id, uin, cookie = '') => {
     const disstid = parseInt(id, 10)
     const pageSize = 1000
     const songs = []
@@ -88,6 +129,7 @@ const get_playlist_dissinfo = async (id, uin) => {
             Origin: 'https://y.qq.com',
             Referer: `https://y.qq.com/n/yqq/playsquare/${id}.html`,
             'Content-Type': 'application/json',
+            ...(cookie ? { Cookie: cookie } : {}),
         }
 
         const result = await (await fetch('https://u.y.qq.com/cgi-bin/musicu.fcg', {
@@ -114,12 +156,31 @@ const get_playlist_dissinfo = async (id, uin) => {
 }
 
 const get_playlist = async (id, cookie = '') => {
-    const cookieObj = parseCookieString(cookie)
-    const uin = cookieObj.uin || cookieObj.wxuin || '0'
+    const auth = parseTencentCookie(cookie)
+    const uin = auth.uin || '0'
+    const normalizedId = String(id || '').trim()
 
-    let songlist = await get_playlist_legacy(id, uin)
-    if (!songlist) {
-        songlist = await get_playlist_dissinfo(id, uin)
+    let songlist = null
+    const favMatch = /^(?:fav|dirid):(\d+)$/i.exec(normalizedId)
+    if (favMatch) {
+        const dirid = Number(favMatch[1])
+        await verifyTencentSession(auth, cookie)
+        const encHostUin = await resolveTencentEuin(cookie)
+        if (!encHostUin) {
+            throw Object.assign(new Error('QQ 音乐账号缺少有效的登录凭证'), { code: 'MUSIC_ACCOUNT_INVALID' })
+        }
+        songlist = await get_playlist_authenticated({ disstid: 0, dirid, encHostUin }, cookie) || []
+    } else {
+        songlist = await get_playlist_legacy(normalizedId, uin, cookie)
+        if (!songlist && auth.numUin && auth.musickey) {
+            const disstid = parseInt(normalizedId, 10)
+            if (Number.isFinite(disstid) && disstid > 0) {
+                songlist = await get_playlist_authenticated({ disstid, dirid: 0 }, cookie)
+            }
+        }
+        if (!songlist) {
+            songlist = await get_playlist_dissinfo(normalizedId, uin, cookie)
+        }
     }
 
     let jsonp

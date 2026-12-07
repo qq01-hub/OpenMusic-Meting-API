@@ -86,4 +86,37 @@ describe('QQ 音乐 Cookie 登录态校验', () => {
     expect(res.userInfo).toMatchObject({ userId: 'o10003', isVip: true, canPlayVip: true })
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
+
+  it('GetUserInfo 返回 500003 时从同请求 homepage 提取真实昵称与头像', async () => {
+    vi.spyOn(qrLogin, 'getVipLoginInfo').mockResolvedValue({ code: 0, data: { identity: { vip: 1 }, svip: 0 } })
+    const fetchMock = vi.fn(async () => ({
+      json: async () => ({
+        req_0: { code: 500003 },
+        homepage: {
+          code: 0,
+          data: {
+            Info: {
+              BaseInfo: {
+                Name: '真实昵称',
+                Avatar: 'http://thirdqq.qlogo.cn/avatar.jpg',
+                BigAvatar: 'http://thirdqq.qlogo.cn/big.jpg',
+                EncryptedUin: 'enc123',
+              },
+            },
+          },
+        },
+      }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const res = await validateTencentCookie('uin=o10004; qqmusic_key=VIP_KEY')
+    expect(res.valid).toBe(true)
+    expect(res.userInfo).toMatchObject({
+      userId: 'o10004',
+      nickname: '真实昵称',
+      avatarUrl: 'https://thirdqq.qlogo.cn/big.jpg',
+      isVip: true,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
 })

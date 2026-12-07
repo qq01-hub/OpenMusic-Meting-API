@@ -808,6 +808,31 @@ const getAdminHtml = () => `<!DOCTYPE html>
             font-weight: 500;
         }
         .help-link:hover { text-decoration: underline; }
+        .qr-edition-tabs {
+            display: flex;
+            gap: 6px;
+            margin: 10px 0 4px;
+            padding: 4px;
+            background: #f1f5f9;
+            border-radius: var(--radius-sm);
+        }
+        .qr-edition-tab {
+            flex: 1;
+            border: none;
+            background: transparent;
+            color: var(--text-secondary);
+            padding: 7px 10px;
+            border-radius: 6px;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: var(--transition);
+        }
+        .qr-edition-tab.active {
+            background: var(--bg-card);
+            color: var(--primary);
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+        }
         .help-content {
             display: none;
             margin-top: 16px;
@@ -1172,6 +1197,10 @@ const getAdminHtml = () => `<!DOCTYPE html>
                                 <label class="checkbox-label"><input type="checkbox" id="monitorEnabled"> 启用定时监测</label>
                             </div>
                             <div class="form-group">
+                                <label class="checkbox-label"><input type="checkbox" id="kugouAutoClaimEnabled" checked> 启用酷狗概念版每日自动领 VIP</label>
+                                <small>定时监测执行时，自动为酷狗概念版（lite）有效账号领取当日畅听 VIP 并升级概念 VIP（每日一次）</small>
+                            </div>
+                            <div class="form-group">
                                 <label>检查间隔（分钟）</label>
                                 <input type="number" id="monitorIntervalInput" min="5" max="1440" value="60">
                                 <small>最小5分钟，最大1440分钟(24小时)</small>
@@ -1197,7 +1226,7 @@ const getAdminHtml = () => `<!DOCTYPE html>
                             <div class="form-group">
                                 <label>响度接口地址</label>
                                 <input type="url" id="loudnessServiceUrl" placeholder="http://meting-api-audio-loudness:3100/analyze">
-                                <small>填写辅助项目的 /analyze 地址；留空则使用平台返回的响度。</small>
+                                <small>可选：网易云、QQ、酷狗、汽水均已原生统一为 -18 LUFS 响度；建议留空以零开销运行，无需额外部署响度分析服务。</small>
                             </div>
                             <button type="submit" class="btn btn-primary">保存响度地址</button>
                         </form>
@@ -1449,16 +1478,24 @@ const getAdminHtml = () => `<!DOCTYPE html>
                     <input type="hidden" id="cookieId">
                     <div class="form-group">
                         <label>平台</label>
-                        <select id="cookiePlatform" required>
+                        <select id="cookiePlatform" required onchange="syncCookiePlatformFields()">
                             <option value="netease">网易云音乐</option>
                             <option value="tencent">QQ音乐</option>
                             <option value="qishui">汽水音乐</option>
                             <option value="kugou">酷狗音乐</option>
                         </select>
                     </div>
+                    <div class="form-group" id="kugouPlatformGroup" style="display:none;">
+                        <label>酷狗客户端版本</label>
+                        <select id="cookieKugouPlatform">
+                            <option value="lite">酷狗概念版（lite · appid 3116）</option>
+                            <option value="standard">酷狗正版（standard · appid 1005）</option>
+                        </select>
+                        <small>正版与概念版 token 互不通用；保存时会自动写入 <code>KUGOU_API_PLATFORM</code> 标记</small>
+                    </div>
                     <div class="form-group">
                         <label>Cookie数据</label>
-                        <textarea id="cookieData" rows="4" required placeholder="请粘贴Cookie数据"></textarea>
+                        <textarea id="cookieData" rows="4" required placeholder="请粘贴Cookie数据" oninput="syncKugouPlatformFromCookie()"></textarea>
                     </div>
                     <div class="form-group">
                         <label>备注</label>
@@ -1503,15 +1540,16 @@ const getAdminHtml = () => `<!DOCTYPE html>
                             <li>复制完整 Cookie，至少需要包含 <code>sessionid</code>、<code>sessionid_ss</code>、<code>sid_guard</code> 或 <code>uid_tt</code> 之一</li>
                             <li>选择“汽水音乐”，粘贴 Cookie 后点击“保存并验证”</li>
                         </ol>
+                    </div>
                     <div class="help-section">
-                        <h4>酷狗音乐 Cookie 获取方法：</h4>
+                        <h4>酷狗音乐（正版 / 概念版）Cookie 获取方法：</h4>
                         <ol>
-                            <li>在已登录的酷狗客户端或可信接口响应中获取登录凭证</li>
-                            <li>粘贴完整 Cookie，必须包含 <code>token</code> 和 <code>userid</code>；建议同时保留 <code>vip_token</code>、<code>vip_type</code>、<code>dfid</code> 与 <code>KUGOU_API_MID</code></li>
-                            <li>选择“酷狗音乐”，粘贴 Cookie 后点击“保存并验证”</li>
-                            <li>SVIP 音质会单独校验，不能按普通 VIP 处理</li>
+                            <li>推荐使用管理端「扫码登录」，可切换登录「酷狗概念版（lite）」或「酷狗正版（standard）」</li>
+                            <li>手动粘贴时必须包含 <code>token</code> 和 <code>userid</code>；建议同时保留 <code>vip_token</code>、<code>vip_type</code>、<code>t1</code>、<code>dfid</code>、<code>KUGOU_API_MID</code> 与 <code>KUGOU_API_DEV</code></li>
+                            <li>请按凭证来源选择对应客户端版本（概念版 <code>KUGOU_API_PLATFORM=lite</code>，正版 <code>KUGOU_API_PLATFORM=standard</code>），两个版本 token 互不通用</li>
+                            <li>概念版畅听 VIP / 概念 VIP 可播放 320 / 无损 / Hi-Res 音质；蝰蛇 / 母带等 SVIP 音质仅正版超级 VIP 支持</li>
                         </ol>
-                    </div>                    </div>
+                    </div>
                 </div>
             </div>
             <div class="modal-footer">
@@ -1533,6 +1571,10 @@ const getAdminHtml = () => `<!DOCTYPE html>
                     <button type="button" class="qr-platform-tab" role="tab" data-platform="tencent" onclick="switchQrPlatform('tencent')"><span>QQ 音乐</span><span class="qr-tab-dot"></span></button>
                     <button type="button" class="qr-platform-tab" role="tab" data-platform="kugou" onclick="switchQrPlatform('kugou')"><span>酷狗</span><span class="qr-tab-dot"></span></button>
                     <button type="button" class="qr-platform-tab" role="tab" data-platform="qishui" onclick="switchQrPlatform('qishui')"><span>汽水</span><span class="qr-tab-dot"></span></button>
+                </div>
+                <div class="qr-edition-tabs" id="kugouQrEditionRow" style="display:none;" role="group" aria-label="酷狗客户端版本">
+                    <button type="button" class="qr-edition-tab active" data-edition="lite" onclick="switchKugouQrEdition('lite')">酷狗概念版 (lite)</button>
+                    <button type="button" class="qr-edition-tab" data-edition="standard" onclick="switchKugouQrEdition('standard')">酷狗正版 (standard)</button>
                 </div>
                 <div class="qr-panel" id="qrPanel">
                     <div class="qr-stage" id="qrStage">
@@ -1767,8 +1809,21 @@ const getAdminHtml = () => `<!DOCTYPE html>
             return new Date(timestamp).toLocaleString('zh-CN');
         };
 
-        const getPlatformName = (platform) => {
-            return platform === 'netease' ? '网易云音乐' : platform === 'qishui' ? '汽水音乐' : platform === 'kugou' ? '酷狗音乐' : 'QQ音乐';
+        const escapeAdminHtml = (value) => String(value === undefined || value === null ? '' : value)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+
+        const getPlatformName = (platform, kugouPlatform) => {
+            if (platform === 'netease') return '网易云音乐';
+            if (platform === 'qishui') return '汽水音乐';
+            if (platform === 'kugou') {
+                if (kugouPlatform === 'lite') return '酷狗概念版';
+                if (kugouPlatform === 'standard') return '酷狗正版';
+                return '酷狗音乐';
+            }
+            return 'QQ音乐';
         };
 
         const getValidationBadge = (cookie) => {
@@ -1776,7 +1831,7 @@ const getAdminHtml = () => `<!DOCTYPE html>
                 return '<span class="badge badge-warning">未验证</span>';
             } else if (cookie.isValid) {
                 const isSvip = Boolean(cookie.userInfo?.isSvip || cookie.userInfo?.canPlaySvip || Number(cookie.userInfo?.svipType) > 0 || String(cookie.userInfo?.vipStage || cookie.userInfo?.vip_stage || '').toLowerCase() === 'svip');
-                let vipText = isSvip ? ' SVIP' : (cookie.userInfo?.isVip ? ' VIP' : '');
+                let vipText = isSvip ? ' SVIP' : (cookie.userInfo?.conceptVip ? (cookie.userInfo?.conceptTier === 'tvip' ? ' 畅听VIP' : ' 概念VIP') : (cookie.userInfo?.isVip ? ' VIP' : ''));
                 return '<span class="badge badge-success">有效' + vipText + '</span>';
             } else {
                 return '<span class="badge badge-error">无效</span>';
@@ -1891,22 +1946,31 @@ const getAdminHtml = () => `<!DOCTYPE html>
                     } else {
                         vipAbilityText = '<span style="color:var(--danger);">✗ 不可播放VIP音乐</span>';
                     }
+                    if (cookie.userInfo.vipExpireTime) {
+                        vipAbilityText += ' <span style="color:var(--text-muted);">（至 ' + escapeAdminHtml(cookie.userInfo.vipExpireTime) + '）</span>';
+                    }
                 }
+                const isKugouLite = cookie.platform === 'kugou' && cookie.kugouPlatform === 'lite';
+                const claimInfoHtml = isKugouLite && cookie.kugouLastClaimResult
+                    ? '<div class="user-info-tooltip">每日领VIP：' + escapeAdminHtml(cookie.kugouLastClaimResult) + (cookie.kugouLastClaimDate ? ' (' + escapeAdminHtml(cookie.kugouLastClaimDate) + ')' : '') + '</div>'
+                    : '';
                 return '<tr>' +
-                    '<td><span class="badge badge-primary">' + getPlatformName(cookie.platform) + '</span></td>' +
-                    '<td class="cookie-preview" title="' + (cookie.cookiePreview || '') + '">' + (cookie.cookiePreview || '-') + '</td>' +
-                    '<td>' + (cookie.note || '-') + '</td>' +
+                    '<td><span class="badge badge-primary">' + escapeAdminHtml(getPlatformName(cookie.platform, cookie.kugouPlatform)) + '</span></td>' +
+                    '<td class="cookie-preview" title="' + escapeAdminHtml(cookie.cookiePreview || '') + '">' + escapeAdminHtml(cookie.cookiePreview || '-') + '</td>' +
+                    '<td>' + escapeAdminHtml(cookie.note || '-') + '</td>' +
                     '<td><div class="validation-status">' + getValidationBadge(cookie) + '</div>' +
                     (vipAbilityText ? '<div class="user-info-tooltip">' + vipAbilityText + '</div>' : '') +
+                    claimInfoHtml +
                     '<div class="user-info-tooltip cookie-error-counts"><span class="url-error-count">成功请求：' + (cookie.requestSuccessCount || 0) + ' 次</span><span class="url-error-count">FM成功：' + (cookie.fmSuccessCount || 0) + ' 次</span><span class="url-error-count">URL 获取失败：' + (cookie.urlErrorCount || 0) + ' 次</span>' +
                     (cookie.platform === 'tencent' ? '<span class="slider-error-count">滑块：' + (cookie.tencentSliderCount || 0) + ' 次</span>' : '') + '</div>' +
-                    (cookie.validationError ? '<div style="color:var(--danger);font-size:11px;">' + cookie.validationError + '</div>' : '') + '</td>' +
+                    (cookie.validationError ? '<div style="color:var(--danger);font-size:11px;">' + escapeAdminHtml(cookie.validationError) + '</div>' : '') + '</td>' +
                     '<td>' + (cookie.isActive ? '<span class="status-dot status-active"></span>启用' : '<span class="status-dot status-inactive"></span>禁用') + '</td>' +
                     '<td>' + formatDate(cookie.createdAt) + '</td>' +
                         '<td class="actions">' +
                         '<button class="btn btn-success btn-sm" onclick="verifyCookie(\\'' + cookie.id + '\\')">验证</button>' +
                         '<button class="btn btn-default btn-sm" onclick="setFmPriority(\\'' + cookie.platform + '\\',\\'' + cookie.id + '\\')">' + (cookie.fmPriority ? '取消FM优先' : '设为FM优先') + '</button>' +
-                        (cookie.platform === 'tencent' ? '<button class="btn btn-warning btn-sm" onclick="refreshCookie(\\'' + cookie.id + '\\')">刷新</button>' : '') +
+                        ((cookie.platform === 'tencent' || cookie.platform === 'kugou') ? '<button class="btn btn-warning btn-sm" onclick="refreshCookie(\\'' + cookie.id + '\\')">刷新</button>' : '') +
+                        (isKugouLite ? '<button class="btn btn-primary btn-sm" onclick="claimKugouVip(\\'' + cookie.id + '\\')">领VIP</button>' : '') +
                         '<button class="btn btn-default btn-sm" onclick="editCookie(\\'' + cookie.id + '\\')">编辑</button>' +
                         '<button class="btn btn-danger btn-sm" onclick="deleteCookie(\\'' + cookie.id + '\\')">删除</button>' +
                     '</td></tr>';
@@ -2325,6 +2389,8 @@ const getAdminHtml = () => `<!DOCTYPE html>
                 document.getElementById('monitorEnabled').checked = configRes.data.enabled;
                 document.getElementById('monitorInterval').textContent = configRes.data.interval;
                 document.getElementById('monitorIntervalInput').value = configRes.data.interval;
+                const kugouAutoClaimEl = document.getElementById('kugouAutoClaimEnabled');
+                if (kugouAutoClaimEl) kugouAutoClaimEl.checked = configRes.data.kugouAutoClaimEnabled !== false;
             }
             if (webhookRes?.success) {
                 document.getElementById('webhookEnabled').checked = webhookRes.data.enabled;
@@ -2351,6 +2417,7 @@ const getAdminHtml = () => `<!DOCTYPE html>
                             case 'check_error': typeText = '检查错误'; typeClass = 'badge-error'; break;
                             case 'cookie_invalid': typeText = 'Cookie失效'; typeClass = 'badge-error'; break;
                             case 'cookie_refreshed': typeText = 'Cookie刷新'; typeClass = 'badge-success'; break;
+                            case 'kugou_vip_claimed': typeText = '概念版领VIP'; typeClass = log.success ? 'badge-success' : 'badge-warning'; break;
                             case 'vip_lost': typeText = 'VIP丢失'; typeClass = 'badge-warning'; break;
                             case 'vip_unavailable': typeText = '无VIP'; typeClass = 'badge-warning'; break;
                             case 'webhook_sent': typeText = '通知发送'; typeClass = log.success ? 'badge-success' : 'badge-error'; break;
@@ -2360,7 +2427,8 @@ const getAdminHtml = () => `<!DOCTYPE html>
                         let details = '';
                         if (log.type === 'check_complete') details = '检查了 ' + log.totalChecked + ' 个Cookie';
                         else if (log.type === 'cookie_invalid') details = log.platformName + ': ' + (log.note || log.cookieId) + ' - ' + log.reason;
-                        else if (log.type === 'cookie_refreshed') details = log.platformName + ': ' + (log.note || log.cookieId) + ' - ' + log.result;
+                        else if (log.type === 'cookie_refreshed') details = escapeAdminHtml((log.platformName || '') + ': ' + (log.note || log.cookieId) + ' - ' + (log.result || ''));
+                        else if (log.type === 'kugou_vip_claimed') details = escapeAdminHtml((log.platformName || '酷狗概念版') + ': ' + (log.note || log.cookieId) + ' - ' + (log.result || ''));
                         else if (log.type === 'vip_lost') details = log.platformName + ': ' + (log.note || log.cookieId) + ' - ' + log.reason;
                         else if (log.type === 'vip_unavailable') details = log.platformName + ': ' + (log.note || log.cookieId) + ' - ' + log.reason;
                         else if (log.type === 'webhook_sent') details = '状态码: ' + log.statusCode;
@@ -2405,11 +2473,11 @@ const getAdminHtml = () => `<!DOCTYPE html>
             },
             kugou: {
                 label: '酷狗音乐',
-                note: '酷狗扫码登录',
-                instruction: '请使用酷狗音乐 App 扫码',
+                note: '酷狗概念版扫码登录',
+                instruction: '请使用酷狗音乐 App 扫码（酷狗概念版）',
                 waiting: '等待酷狗音乐 App 扫码…',
                 scanHint: '已扫码，请在酷狗音乐 App 上确认',
-                hint: '扫码后将保存 token、userid 及设备标识，用于 VIP 音质校验。',
+                hint: '概念版支持每日免费领 VIP（畅听/概念 VIP）；正版与概念版 token 互不通用，可分别扫码共存。',
             },
             qishui: {
                 label: '汽水音乐',
@@ -2422,6 +2490,7 @@ const getAdminHtml = () => `<!DOCTYPE html>
         };
 
         let qrPlatform = 'netease';
+        let kugouQrEdition = 'lite';
         let qrSessionKey = '';
         let qrPollTimer = null;
         let qrBusy = false;
@@ -2513,27 +2582,52 @@ const getAdminHtml = () => `<!DOCTYPE html>
             closeQrVerifyFrame();
         };
 
+        const renderKugouQrEdition = () => {
+            const row = qrEl('kugouQrEditionRow');
+            if (!row) return;
+            row.style.display = qrPlatform === 'kugou' ? 'flex' : 'none';
+            row.querySelectorAll('.qr-edition-tab').forEach(btn => {
+                btn.classList.toggle('active', btn.getAttribute('data-edition') === kugouQrEdition);
+            });
+        };
+
         const applyQrPlatformChrome = () => {
             const meta = QR_PLATFORMS[qrPlatform];
+            renderKugouQrEdition();
+            if (qrPlatform === 'kugou') {
+                const isStd = kugouQrEdition === 'standard';
+                qrEl('qrInstruction').textContent = isStd ? '请使用酷狗音乐 App 扫码（酷狗正版）' : '请使用酷狗音乐 App 扫码（酷狗概念版）';
+                qrEl('qrHint').textContent = isStd
+                    ? '正版扫码用于酷狗正版豪华 VIP / 超级 VIP（含蝰蛇/母带）；与概念版 token 互不通用。'
+                    : '概念版扫码支持概念 VIP / 畅听 VIP 与每日自动领 VIP；与正版 token 互不通用。';
+                return;
+            }
             qrEl('qrInstruction').textContent = meta.instruction;
             qrEl('qrHint').textContent = meta.hint;
         };
 
-        const finishQrLogin = async (platform, cookie) => {
+        const finishQrLogin = async (platform, cookie, kugouPlatform) => {
             const runId = qrRunId;
             const meta = QR_PLATFORMS[platform];
+            const edition = platform === 'kugou' ? (kugouPlatform || kugouQrEdition) : '';
+            const note = platform === 'kugou'
+                ? (edition === 'standard' ? '酷狗正版扫码登录' : '酷狗概念版扫码登录')
+                : meta.note;
+            const label = platform === 'kugou'
+                ? (edition === 'standard' ? '酷狗正版' : '酷狗概念版')
+                : meta.label;
             stopQrPolling();
             setQrStatus('授权成功，正在保存凭证…', 'success');
             setQrDot(platform, 'busy');
             const save = await api('/admin/cookies', {
                 method: 'POST',
-                body: JSON.stringify({ platform, cookie, note: meta.note, isActive: true }),
+                body: JSON.stringify({ platform, cookie, note, isActive: true, ...(edition ? { kugouPlatform: edition } : {}) }),
             });
             // 保存期间用户可能已切换平台或关闭弹窗，此时不能再用旧结果改写界面。
             if (runId !== qrRunId || platform !== qrPlatform) return;
             if (save?.success) {
                 setQrDot(platform, 'ok');
-                showToast(meta.label + ' Cookie 已保存并验证', 'success');
+                showToast(label + ' Cookie 已保存并验证', 'success');
                 const warn = save.data?.validationError;
                 if (warn) showToast('已保存，但验证未通过：' + warn, 'error');
                 closeQrLoginModal();
@@ -2574,7 +2668,7 @@ const getAdminHtml = () => `<!DOCTYPE html>
 
             if (status === 'confirmed') {
                 resetQrVerify();
-                await finishQrLogin(platform, data.cookie);
+                await finishQrLogin(platform, data.cookie, data.kugouPlatform);
                 return;
             }
 
@@ -2633,7 +2727,7 @@ const getAdminHtml = () => `<!DOCTYPE html>
 
             const res = await api('/admin/qr/create', {
                 method: 'POST',
-                body: JSON.stringify({ platform }),
+                body: JSON.stringify({ platform, ...(platform === 'kugou' ? { kugouPlatform: kugouQrEdition } : {}) }),
             });
             if (runId !== qrRunId || platform !== qrPlatform) return;
 
@@ -2664,6 +2758,13 @@ const getAdminHtml = () => `<!DOCTYPE html>
             startQrLogin();
         };
 
+        const switchKugouQrEdition = (edition) => {
+            if (!['lite', 'standard'].includes(edition) || edition === kugouQrEdition) return;
+            kugouQrEdition = edition;
+            if (qrPlatform === 'kugou') startQrLogin();
+            else renderKugouQrEdition();
+        };
+
         const handleQrVerifyMessage = (event) => {
             // 验证页与后台同源（sandbox 必须带 allow-same-origin，见二维码弹窗里的 iframe），
             // 因此只认 event.source 指向当前验证 iframe 的消息即可。
@@ -2688,10 +2789,29 @@ const getAdminHtml = () => `<!DOCTYPE html>
             qrEl('qrLoginModal').classList.add('show');
             startQrLogin();
         };
+        const syncCookiePlatformFields = () => {
+            const platform = document.getElementById('cookiePlatform').value;
+            const group = document.getElementById('kugouPlatformGroup');
+            if (group) group.style.display = platform === 'kugou' ? 'block' : 'none';
+        };
+
+        const syncKugouPlatformFromCookie = () => {
+            if (document.getElementById('cookiePlatform').value !== 'kugou') return;
+            const raw = document.getElementById('cookieData').value || '';
+            const match = raw.match(/(?:^|;)\s*(?:KUGOU_API_PLATFORM|kg_platform)\s*=\s*(lite|concept|standard|default)\b/i);
+            if (!match) return;
+            const val = match[1].toLowerCase();
+            document.getElementById('cookieKugouPlatform').value = (val === 'standard' || val === 'default') ? 'standard' : 'lite';
+        };
+
         const showAddCookieModal = () => {
             document.getElementById('cookieModalTitle').textContent = '添加Cookie';
             document.getElementById('cookieForm').reset();
             document.getElementById('cookieId').value = '';
+            document.getElementById('cookieData').required = true;
+            document.getElementById('cookieData').placeholder = '请粘贴Cookie数据';
+            document.getElementById('cookieKugouPlatform').value = 'lite';
+            syncCookiePlatformFields();
             document.getElementById('cookieActive').checked = true;
             document.getElementById('skipValidation').checked = false;
             document.getElementById('cookieSubmitBtn').disabled = false;
@@ -2706,6 +2826,13 @@ const getAdminHtml = () => `<!DOCTYPE html>
             document.getElementById('cookieModalTitle').textContent = '编辑Cookie';
             document.getElementById('cookieId').value = res.data.id;
             document.getElementById('cookiePlatform').value = res.data.platform;
+            document.getElementById('cookieData').value = '';
+            document.getElementById('cookieData').required = false;
+            document.getElementById('cookieData').placeholder = '留空则保留现有 Cookie，仅更新备注/版本/状态';
+            if (res.data.platform === 'kugou') {
+                document.getElementById('cookieKugouPlatform').value = res.data.kugouPlatform === 'standard' ? 'standard' : 'lite';
+            }
+            syncCookiePlatformFields();
             document.getElementById('cookieNote').value = res.data.note || '';
             document.getElementById('cookieActive').checked = res.data.isActive;
             document.getElementById('skipValidation').checked = false;
@@ -2741,9 +2868,18 @@ const getAdminHtml = () => `<!DOCTYPE html>
             showToast('正在刷新Cookie...', 'success');
             const res = await api('/admin/cookies/' + id + '/refresh', { method: 'POST' });
             if (res?.success) {
-                showToast('Cookie刷新成功');
+                showToast(res.message || 'Cookie刷新成功');
                 loadCookies(); loadDashboard();
             } else showToast(res?.error || '刷新失败', 'error');
+        };
+
+        const claimKugouVip = async (id) => {
+            showToast('正在领取酷狗概念版每日 VIP...', 'success');
+            const res = await api('/admin/cookies/' + id + '/claim-vip', { method: 'POST' });
+            if (res?.success) {
+                showToast(res.message || '概念版 VIP 领取成功');
+                loadCookies(); loadDashboard();
+            } else showToast(res?.error || '领取失败', 'error');
         };
 
         const deleteCookie = async (id) => {
@@ -2826,8 +2962,17 @@ const getAdminHtml = () => `<!DOCTYPE html>
         document.getElementById('cookieForm').addEventListener('submit', async (e) => {
             e.preventDefault();
             const id = document.getElementById('cookieId').value;
+            const platform = document.getElementById('cookiePlatform').value;
             const skipValidation = document.getElementById('skipValidation').checked;
-            const data = { platform: document.getElementById('cookiePlatform').value, cookie: document.getElementById('cookieData').value, note: document.getElementById('cookieNote').value, isActive: document.getElementById('cookieActive').checked, skipValidation };
+            const cookieText = document.getElementById('cookieData').value.trim();
+            const data = {
+                platform,
+                note: document.getElementById('cookieNote').value,
+                isActive: document.getElementById('cookieActive').checked,
+                skipValidation,
+            };
+            if (!id || cookieText) data.cookie = cookieText;
+            if (platform === 'kugou') data.kugouPlatform = document.getElementById('cookieKugouPlatform').value;
             const submitBtn = document.getElementById('cookieSubmitBtn');
             submitBtn.disabled = true; submitBtn.innerHTML = '<span class="loading"></span> 验证中...';
             let res;
@@ -2951,7 +3096,8 @@ const getAdminHtml = () => `<!DOCTYPE html>
             e.preventDefault();
             const enabled = document.getElementById('monitorEnabled').checked;
             const interval = parseInt(document.getElementById('monitorIntervalInput').value);
-            const res = await api('/admin/monitor', { method: 'PUT', body: JSON.stringify({ enabled, interval }) });
+            const kugouAutoClaimEnabled = document.getElementById('kugouAutoClaimEnabled')?.checked !== false;
+            const res = await api('/admin/monitor', { method: 'PUT', body: JSON.stringify({ enabled, interval, kugouAutoClaimEnabled }) });
             if (res?.success) { showToast('监测设置已保存'); loadMonitor(); }
             else showToast(res?.error || '保存失败', 'error');
         });

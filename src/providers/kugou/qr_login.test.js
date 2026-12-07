@@ -10,11 +10,39 @@ describe('酷狗扫码会话', () => {
       request: async () => ({ data: { status: 4, token: 'api-token', userid: 12345, vip_type: 1, vip_token: 'vip-token' } }),
     })
 
-    expect(result).toMatchObject({ status: 'confirmed', userId: '12345' })
+    expect(result).toMatchObject({ status: 'confirmed', userId: '12345', kugouPlatform: 'lite' })
     expect(result.cookie).toContain('token=api-token')
     expect(result.cookie).toContain('userid=12345')
+    expect(result.cookie).toContain('KUGOU_API_PLATFORM=lite')
+    expect(result.cookie).toContain('KUGOU_API_MAC=02:00:00:00:00:00')
     expect(result.cookie).toContain('KUGOU_API_DEV=')
     expect(result.validation).toEqual({ valid: true, source: 'qr' })
+  })
+  it('支持切换酷狗正版(1005)与概念版(3116)扫码并在确认后写入对应平台与注册后的 dfid', async () => {
+    let capturedProfile = null
+    const session = await createKugouQrSession({
+      edition: 'standard',
+      request: async (_device, profile) => {
+        capturedProfile = profile
+        return { status: 1, data: { qrcode: 'qr-key-std' } }
+      },
+    })
+
+    expect(capturedProfile).toMatchObject({ name: 'standard', appid: 1005, clientver: 20489 })
+    expect(session).toMatchObject({ platform: 'kugou', kugouPlatform: 'standard', key: 'qr-key-std' })
+
+    const result = await checkKugouQrSession(session.key, {
+      request: async (_key, _device, profile) => {
+        expect(profile.appid).toBe(1005)
+        return { data: { status: 4, token: 'std-token', userid: 54321, vip_type: 1, t1: 't1-val' } }
+      },
+      registerDevice: async () => ({ dfid: 'registered-qr-dfid' }),
+    })
+
+    expect(result).toMatchObject({ status: 'confirmed', userId: '54321', kugouPlatform: 'standard' })
+    expect(result.cookie).toContain('KUGOU_API_PLATFORM=standard')
+    expect(result.cookie).toContain('dfid=registered-qr-dfid')
+    expect(result.cookie).toContain('t1=t1-val')
   })
   it('为扫码会话保留设备 Cookie，并返回可扫描地址', async () => {
     const session = await createKugouQrSession({

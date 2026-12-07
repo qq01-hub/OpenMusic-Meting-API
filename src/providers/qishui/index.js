@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { normalizeLoudness } from '../../quality.js'
+import { dbfsToLinearPeak, lufsToReplayGain, normalizeLoudness } from '../../quality.js'
 import { generateQishuiSignatureHeaders, isQishuiRemoteSignerConfigured } from './signature.js'
 
 const PUBLIC_SEARCH = 'https://api-vehicle.volcengine.com/v2/search/type'
@@ -28,22 +28,71 @@ const text = (value) => String(value ?? '').trim()
 const object = (...values) => values.find(value => value && typeof value === 'object' && !Array.isArray(value)) || {}
 const array = (...values) => values.find(Array.isArray) || []
 
-const loudnessFromNode = (node) => {
-    if (!node || typeof node !== 'object' || Array.isArray(node)) return undefined
-    const hasPeak = node.peak !== undefined || node.volume_peak !== undefined
-    const hasGain = node.gain !== undefined || node.loudness !== undefined
-    if (!hasPeak || !hasGain) return undefined
-    return normalizeLoudness({
-        gain: node.gain ?? node.loudness,
-        peak: node.peak ?? node.volume_peak,
-    })
+const QISHUI_LOUDNESS_CACHE_TTL_MS = 6 * 60 * 60 * 1000
+const QISHUI_LOUDNESS_CACHE_MAX = 1000
+const qishuiLoudnessCache = new Map()
+
+const readCachedQishuiLoudness = (id) => {
+    const key = text(id)
+    if (!key) return undefined
+    const entry = qishuiLoudnessCache.get(key)
+    if (!entry) return undefined
+    if (Date.now() > entry.expiresAt) {
+        qishuiLoudnessCache.delete(key)
+        return undefined
+    }
+    return entry.loudness
 }
 
-/** 从汽水原生响应中读取 VolumeInfo；不把智能音效链的 gain_db 当作歌曲响度。 */
+const cacheQishuiLoudness = (id, loudness) => {
+    const key = text(id)
+    if (!key || !loudness) return
+    qishuiLoudnessCache.delete(key)
+    qishuiLoudnessCache.set(key, { loudness, expiresAt: Date.now() + QISHUI_LOUDNESS_CACHE_TTL_MS })
+    while (qishuiLoudnessCache.size > QISHUI_LOUDNESS_CACHE_MAX) {
+        const oldest = qishuiLoudnessCache.keys().next().value
+        if (oldest === undefined) break
+        qishuiLoudnessCache.delete(oldest)
+    }
+}
+
+const loudnessFromNode = (node) => {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return undefined
+    const rawPeak = node.peak ?? node.Peak ?? node.volume_peak ?? node.VolumePeak
+    const rawLoudness = node.loudness ?? node.Loudness
+    const rawGain = node.gain ?? node.Gain
+    const hasPeak = rawPeak !== undefined && rawPeak !== null && rawPeak !== ''
+    const hasLoudness = rawLoudness !== undefined && rawLoudness !== null && rawLoudness !== ''
+    const hasGain = rawGain !== undefined && rawGain !== null && rawGain !== ''
+    if (!hasPeak || (!hasLoudness && !hasGain)) return undefined
+
+    // 汽水 video_model.volume.loudness 为歌曲绝对响度（LUFS，如 -11.1），需换算为 -18 LUFS 增益修正值；
+    // 若节点显式提供 gain（相对增益）则直接透传。peak 通常已是线性峰值（0~1+），若为负 dBFS 则转线性。
+    const gain = hasLoudness ? lufsToReplayGain(rawLoudness) : Number(rawGain)
+    const numericPeak = Number(rawPeak)
+    const peak = Number.isFinite(numericPeak)
+        ? (numericPeak < 0 ? dbfsToLinearPeak(numericPeak) : (numericPeak > 0 ? numericPeak : undefined))
+        : undefined
+    if (!Number.isFinite(gain) || peak === undefined) return undefined
+    return normalizeLoudness({ gain, peak })
+}
+
+/**
+ * 从汽水原生响应（含字符串化的 track_player.video_model 与 volume_info_json）中读取响度信息；
+ * 自动将绝对 LUFS 换算为统一 -18 LUFS 增益修正值，且不把智能音效链的 gain_db 当作歌曲响度。
+ */
 export const mapQishuiLoudness = (payload) => {
     const seen = new Set()
     const visit = (node, depth = 0) => {
-        if (!node || typeof node !== 'object' || depth > 8 || seen.has(node)) return undefined
+        if (!node || depth > 8) return undefined
+        if (typeof node === 'string') {
+            const value = node.trim()
+            if ((value.startsWith('{') || value.startsWith('[')) && value.length < 2_000_000) {
+                try { return visit(JSON.parse(value), depth + 1) } catch {}
+            }
+            return undefined
+        }
+        if (typeof node !== 'object' || seen.has(node)) return undefined
         seen.add(node)
         if (Array.isArray(node)) {
             for (const item of node.slice(0, 250)) {
@@ -55,10 +104,13 @@ export const mapQishuiLoudness = (payload) => {
         const direct = loudnessFromNode(node)
         if (direct) return direct
         for (const [key, value] of Object.entries(node).slice(0, 250)) {
-            if (/^(?:volume[_-]?info|loudness[_-]?info)$/i.test(key) && value && typeof value === 'object') {
-                const result = loudnessFromNode(value)
+            if (/^(?:volume|volume[_-]?info(?:_json)?|loudness[_-]?info)$/i.test(key)) {
+                const result = visit(value, depth + 1)
                 if (result) return result
             }
+        }
+        for (const [key, value] of Object.entries(node).slice(0, 250)) {
+            if (/^(?:volume|volume[_-]?info(?:_json)?|loudness[_-]?info)$/i.test(key)) continue
             const result = visit(value, depth + 1)
             if (result) return result
         }
@@ -225,7 +277,12 @@ const requestJson = async (url, {
         }
         const status = object(json?.status_info, json?.statusInfo)
         const code = Number(status.status_code ?? status.statusCode ?? json?.status_code ?? 0)
-        if (code) throw new Error(text(status.status_msg || status.statusMsg || json?.message || `汽水状态码 ${code}`))
+        if (code) {
+            const error = new Error(text(status.status_msg || status.statusMsg || json?.message || `汽水状态码 ${code}`))
+            error.statusCode = code
+            if (code === 1000016) error.code = 'MUSIC_ACCOUNT_INVALID'
+            throw error
+        }
         return json
     } finally {
         clearTimeout(timer)
@@ -244,6 +301,11 @@ const imageDescriptorUrl = (value) => {
     const base = bases.find((item) => typeof item === 'string' && /^https?:\/\//i.test(item))
     if (!base) return ''
     const prefix = text(value.template_prefix || value.templatePrefix)
+    // 头像字段（larger_avatar_url / medium_avatar_url）的 urls[0] 往往已是带签名的完整 URL 且已包含 uri，
+    // 不能再把 uri 拼到查询参数末尾，否则会破坏签名地址。
+    if (!prefix && (base.includes('?') || base.includes(uri) || /\.(?:jpe?g|png|webp|gif|avif)(?:$|\?)/i.test(base))) {
+        return base
+    }
     const suffix = prefix ? `~${prefix}-crop-center:192:192.jpg` : ''
     return joinUrl(base, `${uri}${suffix}`)
 }
@@ -430,27 +492,44 @@ const get_search_playlists = async (keyword, cookie) => {
 
 const get_playlist = async (id, cookie) => {
     if (!text(id) || !qishuiCookieHasLogin(cookie)) return []
-    const params = pcParams({
-        version_name: '3.6.0',
-        version_code: '30060000',
-        playlist_id: text(id),
-        cursor: '',
-        count: '100',
-    })
-    try {
-        const json = await requestJson(
-            urlWithParams(`${PC_API}/luna/pc/playlist/detail`, params),
-            {
-                cookie,
-                timeout: 15000,
-                headers: { 'User-Agent': PLAYLIST_WEB_UA },
-            },
-        )
-        return collectMedia(json).map(mapMedia).filter(Boolean)
-    } catch (error) {
-        console.warn('[Qishui] 歌单详情获取失败:', error.message)
-        return []
+    const songs = []
+    const seen = new Set()
+    let cursor = ''
+    for (let page = 0; page < 5; page += 1) {
+        const params = pcParams({
+            version_name: '3.6.0',
+            version_code: '30060000',
+            playlist_id: text(id),
+            cursor,
+            count: '100',
+        })
+        try {
+            const json = await requestJson(
+                urlWithParams(`${PC_API}/luna/pc/playlist/detail`, params),
+                {
+                    cookie,
+                    timeout: 15000,
+                    headers: { 'User-Agent': PLAYLIST_WEB_UA },
+                },
+            )
+            const batch = collectMedia(json).map(mapMedia).filter(Boolean)
+            for (const item of batch) {
+                if (!seen.has(item.id)) {
+                    seen.add(item.id)
+                    songs.push(item)
+                }
+            }
+            const nextCursor = text(json?.next_cursor || json?.data?.next_cursor)
+            const hasMore = Boolean(json?.has_more ?? json?.data?.has_more)
+            if (!hasMore || !nextCursor || nextCursor === cursor || !batch.length) break
+            cursor = nextCursor
+        } catch (error) {
+            if (error?.code === 'MUSIC_ACCOUNT_INVALID') throw error
+            console.warn('[Qishui] 歌单详情获取失败:', error.message)
+            break
+        }
     }
+    return songs
 }
 
 const getPublicDetail = async (id) => {
@@ -460,11 +539,32 @@ const getPublicDetail = async (id) => {
     return array(json?.data?.list)[0] || null
 }
 
-const getSeoTrackDetail = async (id, cookie) => requestJson(urlWithParams(`${LUNA_API}/luna/h5/seo_track`, {
-    ...mediaPlayerAndroidParams(),
-    track_id: id,
-    device_platform: 'web',
-}), { cookie, timeout: 12000, headers: { 'User-Agent': LUNA_ANDROID_UA } })
+const getSeoTrackDetail = async (id, cookie, timeout = 12000) => {
+    const json = await requestJson(urlWithParams(`${LUNA_API}/luna/h5/seo_track`, {
+        ...mediaPlayerAndroidParams(),
+        track_id: id,
+        device_platform: 'web',
+    }), { cookie, timeout, headers: { 'User-Agent': LUNA_ANDROID_UA } })
+    const loudness = mapQishuiLoudness(json)
+    if (loudness) cacheQishuiLoudness(id, loudness)
+    return json
+}
+
+const resolveQishuiLoudness = async (id, payload, cookie) => {
+    const direct = mapQishuiLoudness(payload)
+    if (direct) {
+        cacheQishuiLoudness(id, direct)
+        return direct
+    }
+    const cached = readCachedQishuiLoudness(id)
+    if (cached) return cached
+    try {
+        const seo = await getSeoTrackDetail(id, cookie, 5000)
+        return mapQishuiLoudness(seo)
+    } catch {
+        return undefined
+    }
+}
 
 const get_song_info = async (id, cookie) => {
     try {
@@ -672,7 +772,7 @@ const get_pc_song_url = async (id, cookie, options = {}) => {
         hasVideoModel: Boolean(json?.track_player?.video_model),
     }))
     const stream = selectSongStream(collectStreams(json), options)
-    const loudness = mapQishuiLoudness(json)
+    const loudness = stream ? await resolveQishuiLoudness(id, json, cookie) : undefined
     return loudness && stream ? { ...stream, loudness } : stream
 }
 const get_media_player_song_url = async (id, cookie, options = {}) => {
@@ -701,7 +801,7 @@ const get_media_player_song_url = async (id, cookie, options = {}) => {
         hasVideoModel: Boolean(object(json?.player_infos?.[0], json?.playerInfos?.[0]).video_model),
     }))
     const stream = selectSongStream(collectStreams(json), options)
-    const loudness = mapQishuiLoudness(json)
+    const loudness = stream ? await resolveQishuiLoudness(id, json, cookie) : undefined
     return loudness && stream ? { ...stream, loudness } : stream
 }
 
@@ -911,7 +1011,177 @@ export const parseQishuiMembership = (payload) => {
     return { known, isVip, isSvip }
 }
 
-const support_type = ['url', 'lrc', 'song', 'pic', 'search', 'playlist', 'search_playlist', 'fm']
+const normalizeQishuiPlaylistFilter = (value = '') => {
+    const filter = text(value).toLowerCase()
+    if (['liked', 'created', 'collected', 'all'].includes(filter)) return filter
+    return 'all'
+}
+
+const filterQishuiPlaylists = (playlists = [], filter = 'all') => {
+    const mode = normalizeQishuiPlaylistFilter(filter)
+    if (mode === 'liked') return playlists.filter((item) => item.category === 'liked' || item.isLiked)
+    if (mode === 'created') return playlists.filter((item) => item.category === 'created' || item.category === 'liked')
+    if (mode === 'collected') return playlists.filter((item) => item.category === 'collected')
+    return playlists
+}
+
+export const mapQishuiUserPlaylist = (raw = {}, { defaultCategory = 'created', currentUserId = '' } = {}) => {
+    const playlist = object(raw?.playlist, raw?.entity?.playlist, raw)
+    const id = text(playlist.id || playlist.playlist_id)
+    if (!id) return null
+    const title = text(playlist.title || playlist.name) || '未命名歌单'
+    const owner = object(playlist.owner, playlist.creator)
+    const ownerId = text(owner.id || owner.user_id || owner.uid)
+    const isLiked = Boolean(
+        playlist.is_default
+        || playlist.isDefault
+        || Number(playlist.type ?? playlist.playlist_type) === 2
+        || title === '我喜欢的音乐',
+    )
+    const category = isLiked
+        ? 'liked'
+        : (defaultCategory === 'collected' || (ownerId && currentUserId && ownerId !== currentUserId)
+            ? 'collected'
+            : defaultCategory)
+    const isPrivate = Boolean(
+        playlist.is_private
+        || playlist.isPrivate
+        || Number(playlist.privacy_status) === 1,
+    )
+    return {
+        id,
+        title,
+        author: text(playlist.creator_name || owner.nickname || owner.name),
+        pic: firstUrl(playlist.url_cover || playlist.cover_url || playlist.cover || playlist.coverURL),
+        url: id,
+        trackCount: Number(playlist.count_tracks ?? playlist.track_count ?? playlist.song_count ?? 0) || 0,
+        category,
+        isLiked,
+        isPrivate,
+        source: 'qishui',
+    }
+}
+
+const extractQishuiProfilePayload = (json = {}) => {
+    // 不同版本的 PC 接口有时把 my_info 放在 data 内，有时直接放在顶层。
+    // 两层都保留检查，避免外层 data 被选中后丢掉顶层会员信息。
+    const root = json?.data || json || {}
+    const user = object(
+        root.my_info, root.myInfo, root.user, root.user_info, root.account, root.me,
+        json?.my_info, json?.myInfo, json?.user, json?.user_info,
+        root,
+    )
+    const membership = parseQishuiMembership(json)
+    // 汽水 PC 接口的正式会员等级位于 my_info.vip_stage；该字段优先于 is_vip。
+    // 这样普通 VIP 标记不会把 SVIP 账号降级成 VIP。
+    const vipStage = text(user.vip_stage || user.vipStage).toLowerCase().replace(/[\s_-]+/g, '')
+    const explicitSvip = vipStage === 'svip' || vipStage === 'supervip' || vipStage === '超级会员'
+    // 仅使用 PC 会员接口中明确的汽水会员字段；普通 VIP 不会被当作 SVIP。
+    const isVip = membership.isVip || membership.isSvip || explicitSvip
+    const isSvip = explicitSvip || membership.isSvip
+    const rawStats = object(root.my_stats, root.myStats, json?.my_stats, json?.myStats, user)
+    const stats = {}
+    const following = rawStats.count_following ?? user.count_following
+    const follower = rawStats.count_follower ?? rawStats.count_followed ?? user.count_follower ?? user.count_followed
+    const createdPlaylists = rawStats.count_created_playlists ?? user.count_created_playlists
+    const collectedPlaylists = rawStats.count_collected_playlists ?? user.count_collected_playlists
+    if (following !== undefined) stats.follows = Number(following) || 0
+    if (follower !== undefined) stats.fans = Number(follower) || 0
+    if (createdPlaylists !== undefined) stats.createdPlaylistCount = Number(createdPlaylists) || 0
+    if (collectedPlaylists !== undefined) stats.collectedPlaylistCount = Number(collectedPlaylists) || 0
+    return {
+        userId: text(user.id || user.user_id || user.uid),
+        nickname: text(user.nickname || user.nick_name || user.name || user.douyin_id || '汽水用户'),
+        avatarUrl: firstUrl(user.avatar_url || user.avatar || user.larger_avatar_url),
+        signature: text(user.signature || user.bio || user.intro),
+        isVip,
+        isSvip,
+        vipStage: vipStage || '',
+        vipType: isSvip ? 2 : isVip ? 1 : 0,
+        canPlayVip: isVip || isSvip,
+        canPlaySvip: isSvip,
+        membershipKnown: membership.known,
+        stats,
+    }
+}
+
+const get_user_profile = async (cookie) => {
+    if (!qishuiCookieHasLogin(cookie)) {
+        throw Object.assign(new Error('Cookie 缺少汽水登录态'), { code: 'MUSIC_ACCOUNT_INVALID' })
+    }
+    const json = await requestJson(urlWithParams(`${PC_API}/luna/pc/me`, pcParams()), {
+        cookie,
+        timeout: 12000,
+        headers: {
+            'Cache-Control': 'no-cache, no-store',
+            Pragma: 'no-cache',
+        },
+    })
+    const { membershipKnown: _, vipStage: __, ...profile } = extractQishuiProfilePayload(json)
+    return { platform: 'qishui', ...profile }
+}
+
+const get_user_playlists = async (filter = '', cookie = '') => {
+    if (!qishuiCookieHasLogin(cookie)) {
+        throw Object.assign(new Error('Cookie 缺少汽水登录态'), { code: 'MUSIC_ACCOUNT_INVALID' })
+    }
+    const mode = normalizeQishuiPlaylistFilter(filter)
+    const needCreated = mode !== 'collected'
+    const needCollected = mode === 'all' || mode === 'collected'
+
+    const tasks = {
+        created: needCreated
+            ? requestJson(urlWithParams(`${PC_API}/luna/pc/me/playlist`, pcParams()), { cookie, timeout: 12000 })
+            : Promise.resolve(null),
+        collected: needCollected
+            ? requestJson(urlWithParams(`${PC_API}/luna/pc/me/collection/mixed`, pcParams()), { cookie, timeout: 12000 })
+            : Promise.resolve(null),
+    }
+
+    const [createdSettled, collectedSettled] = await Promise.allSettled([tasks.created, tasks.collected])
+    if (createdSettled.status === 'rejected' && createdSettled.reason?.code === 'MUSIC_ACCOUNT_INVALID') {
+        throw createdSettled.reason
+    }
+    if (collectedSettled.status === 'rejected' && collectedSettled.reason?.code === 'MUSIC_ACCOUNT_INVALID') {
+        throw collectedSettled.reason
+    }
+    if ((needCreated && createdSettled.status === 'rejected') && (!needCollected || collectedSettled.status === 'rejected')) {
+        throw createdSettled.reason
+    }
+    if (!needCreated && needCollected && collectedSettled.status === 'rejected') {
+        throw collectedSettled.reason
+    }
+
+    const results = []
+    const seen = new Set()
+    const pushUnique = (item) => {
+        if (!item || seen.has(item.id)) return
+        seen.add(item.id)
+        results.push(item)
+    }
+
+    if (needCreated && createdSettled.status === 'fulfilled' && createdSettled.value) {
+        const json = createdSettled.value
+        const list = array(json.playlists, json.data?.playlists)
+        const mapped = list.map((item) => mapQishuiUserPlaylist(item, { defaultCategory: 'created' })).filter(Boolean)
+        mapped.sort((a, b) => Number(b.isLiked) - Number(a.isLiked))
+        mapped.forEach(pushUnique)
+    }
+
+    if (needCollected && collectedSettled.status === 'fulfilled' && collectedSettled.value) {
+        const json = collectedSettled.value
+        const mixed = array(json.mixed_collections, json.data?.mixed_collections, json.items, json.collections)
+        mixed
+            .filter((item) => item && typeof item === 'object' && (item.playlist || item.entity?.playlist))
+            .map((item) => mapQishuiUserPlaylist(item, { defaultCategory: 'collected' }))
+            .filter(Boolean)
+            .forEach(pushUnique)
+    }
+
+    return filterQishuiPlaylists(results, mode)
+}
+
+const support_type = ['url', 'lrc', 'song', 'pic', 'search', 'playlist', 'search_playlist', 'fm', 'user_profile', 'user_playlist']
 
 const handle = async (type, id, cookie = '', options = {}) => {
     if (type === 'search') return get_search_songs(id, cookie)
@@ -922,6 +1192,8 @@ const handle = async (type, id, cookie = '', options = {}) => {
     if (type === 'playlist') return get_playlist(id, cookie)
     if (type === 'search_playlist') return get_search_playlists(id, cookie)
     if (type === 'fm') return get_personal_fm(id, cookie)
+    if (type === 'user_profile') return get_user_profile(cookie)
+    if (type === 'user_playlist') return get_user_playlists(id, cookie)
     return -1
 }
 
@@ -936,37 +1208,11 @@ export const getQishuiProfile = async (cookie) => {
                 Pragma: 'no-cache',
             },
         })
-        // 不同版本的 PC 接口有时把 my_info 放在 data 内，有时直接放在顶层。
-        // 两层都保留检查，避免外层 data 被选中后丢掉顶层会员信息。
-        const root = json?.data || json || {}
-        const user = object(
-            root.my_info, root.myInfo, root.user, root.user_info, root.account, root.me,
-            json?.my_info, json?.myInfo, json?.user, json?.user_info,
-            root,
-        )
-        const membership = parseQishuiMembership(json)
-        // 汽水 PC 接口的正式会员等级位于 my_info.vip_stage；该字段优先于 is_vip。
-        // 这样普通 VIP 标记不会把 SVIP 账号降级成 VIP。
-        const vipStage = text(user.vip_stage || user.vipStage).toLowerCase().replace(/[\s_-]+/g, '')
-        const explicitSvip = vipStage === 'svip' || vipStage === 'supervip' || vipStage === '超级会员'
-        // 仅使用 PC 会员接口中明确的汽水会员字段；普通 VIP 不会被当作 SVIP。
-        const isVip = membership.isVip || membership.isSvip || explicitSvip
-        const isSvip = explicitSvip || membership.isSvip
+        const { signature: _, stats: __, ...userInfo } = extractQishuiProfilePayload(json)
         return {
             valid: true,
             error: null,
-            userInfo: {
-                userId: text(user.id || user.user_id || user.uid),
-                nickname: text(user.nickname || user.nick_name || user.name || user.douyin_id || '汽水用户'),
-                avatarUrl: firstUrl(user.avatar_url || user.avatar || user.larger_avatar_url),
-                isVip,
-                isSvip,
-                vipStage: vipStage || '',
-                vipType: isSvip ? 2 : isVip ? 1 : 0,
-                canPlayVip: isVip || isSvip,
-                canPlaySvip: isSvip,
-                membershipKnown: membership.known,
-            },
+            userInfo,
         }
     } catch (error) {
         return { valid: false, error: `汽水 Cookie 验证失败: ${error.message}`, userInfo: null }

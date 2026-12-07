@@ -6,10 +6,12 @@ import { get_search_songs } from "./search.js"
 import { get_search_playlists } from "./search_playlist.js"
 import { get_personal_fm } from "./personal_fm.js"
 import { get_dj_programs, get_dj_detail, get_dj_program_detail, get_dj_hot, get_search_djs } from "./dj.js"
+import { get_user_profile, get_user_playlists } from "./user.js"
 
 const support_type = [
     'url', 'lrc', 'song', 'playlist', 'artist', 'search', 'search_playlist', 'pic', 'fm',
     'dj', 'dj_detail', 'djprogram', 'dj_hot', 'search_dj',
+    'user_profile', 'user_playlist',
 ]
 
 const handle = async (type, id, cookie = '', options = {}) => {
@@ -56,6 +58,12 @@ const handle = async (type, id, cookie = '', options = {}) => {
             break
         case 'search_dj':
             result = await get_search_djs(id, cookie)
+            break
+        case 'user_profile':
+            result = await get_user_profile(cookie)
+            break
+        case 'user_playlist':
+            result = await get_user_playlists(id, cookie)
             break
         default:
             return -1;

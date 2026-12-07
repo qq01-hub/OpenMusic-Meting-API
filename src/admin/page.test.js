@@ -111,3 +111,15 @@ it('formats interface logs with account notes, Chinese summaries, filtering, and
     expect(tbody.innerHTML).not.toContain('<img src=x')
     expect(tbody.innerHTML).toContain('&lt;img src=x onerror=alert(1)&gt;')
 })
+
+it('renders Kugou dual-edition controls, token refresh, and concept VIP claim UI', () => {
+    const html = adminPageHandler({ html: value => value })
+    expect(html).toContain('id="kugouQrEditionRow"')
+    expect(html).toContain('switchKugouQrEdition(\'lite\')')
+    expect(html).toContain('switchKugouQrEdition(\'standard\')')
+    expect(html).toContain('id="cookieKugouPlatform"')
+    expect(html).toContain('id="kugouAutoClaimEnabled"')
+    expect(html).toContain('/claim-vip')
+    expect(html).toContain('酷狗概念版')
+    expect(html).toContain('酷狗正版')
+})

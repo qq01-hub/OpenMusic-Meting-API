@@ -66,7 +66,79 @@ describe('酷狗在线验证', () => {
     )
     expect(await validateKugouCookie('token=valid; userid=10001')).toMatchObject({
       valid: true,
-      userInfo: { userId: '10001', isVip: true, isSvip: true, canPlaySvip: true },
+      userInfo: { userId: '10001', isVip: true, isSvip: true, canPlaySvip: true, kugouPlatform: 'lite' },
+    })
+  })
+
+  it('正确识别酷狗概念版 busi_vip（概念VIP/畅听VIP）为 VIP 且不误判为正版 SVIP，并拉取昵称', async () => {
+    const fetchMock = mockResponses(
+      { status: 1, error_code: 0, data: { auth: 'verified' } },
+      {
+        status: 1,
+        error_code: 0,
+        data: {
+          is_vip: 0,
+          vip_type: 0,
+          busi_vip: [
+            { busi_type: 'concept', product_type: 'svip', is_vip: 1, vip_end_time: '2099-12-31 23:59:59' },
+            { busi_type: 'concept', product_type: 'tvip', is_vip: 1, vip_end_time: '2099-12-20 23:59:59' },
+          ],
+        },
+      },
+      { status: 1, error_code: 0, data: { nickname: '概念测试号', pic: 'http://img.example/avatar.jpg' } },
+    )
+
+    const result = await validateKugouCookie('KUGOU_API_PLATFORM=lite; token=valid; userid=10001; dfid=dfid-1')
+    expect(result).toMatchObject({
+      valid: true,
+      userInfo: {
+        userId: '10001',
+        nickname: '概念测试号',
+        avatarUrl: 'https://img.example/avatar.jpg',
+        kugouPlatform: 'lite',
+        isVip: true,
+        canPlayVip: true,
+        isSvip: false,
+        canPlaySvip: false,
+        conceptVip: true,
+        conceptTier: 'svip',
+        vipExpireTime: '2099-12-31 23:59:59',
+      },
+    })
+    expect(fetchMock.mock.calls[0][0].searchParams.get('appid')).toBe('3116')
+    expect(fetchMock.mock.calls[1][0].searchParams.get('appid')).toBe('3116')
+    expect(fetchMock.mock.calls[2][0].pathname).toBe('/v3/get_my_info')
+  })
+
+  it('正版 Cookie 按 standard appid=1005 校验并识别超级 VIP 到期时间', async () => {
+    const fetchMock = mockResponses(
+      { status: 1, error_code: 0, data: { auth: 'verified' } },
+      { status: 1, error_code: 0, data: { is_vip: 1, vip_type: 6, su_vip_end_time: '2099-06-01 00:00:00' } },
+    )
+
+    const result = await validateKugouCookie('KUGOU_API_PLATFORM=standard; token=std-valid; userid=20002; dfid=dfid-2')
+    expect(result).toMatchObject({
+      valid: true,
+      userInfo: {
+        userId: '20002',
+        kugouPlatform: 'standard',
+        isVip: true,
+        canPlayVip: true,
+        isSvip: true,
+        canPlaySvip: true,
+        vipExpireTime: '2099-06-01 00:00:00',
+      },
+    })
+    expect(fetchMock.mock.calls[0][0].searchParams.get('appid')).toBe('1005')
+    expect(fetchMock.mock.calls[0][0].searchParams.get('clientver')).toBe('20489')
+  })
+
+  it('将 20018 识别为酷狗登录失效', async () => {
+    mockResponses({ status: 0, error_code: 20018, data: 'login expired' })
+    expect(await validateKugouCookie('token=expired; userid=10001')).toEqual({
+      valid: false,
+      error: '酷狗 token 已失效，请重新扫码登录后再验证',
+      userInfo: null,
     })
   })
 })
@@ -96,6 +168,24 @@ describe('酷狗会员权益映射', () => {
       isSvip: true,
       canPlayVip: true,
       canPlaySvip: true,
+    })
+  })
+
+  it('已过期的概念版 busi_vip 不会误判为有效 VIP', () => {
+    const now = Date.parse('2026-12-07T16:00:00+08:00')
+    expect(mapKugouMembership({
+      is_vip: 0,
+      vip_type: 0,
+      busi_vip: [
+        { busi_type: 'concept', product_type: 'svip', is_vip: 1, vip_end_time: '2026-12-01 00:00:00' },
+        { busi_type: 'concept', product_type: 'tvip', is_vip: 0, vip_end_time: '2026-12-02 00:00:00' },
+      ],
+    }, {}, now)).toMatchObject({
+      isVip: false,
+      isSvip: false,
+      canPlayVip: false,
+      canPlaySvip: false,
+      conceptVip: false,
     })
   })
 })

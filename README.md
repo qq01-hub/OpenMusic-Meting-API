@@ -4,13 +4,22 @@
 
 统一的多平台音乐 API 服务
 
-网易云音乐 · QQ 音乐 · 汽水音乐 · 酷狗音乐
+网易云音乐 · QQ 音乐 · 汽水音乐 · 酷狗音乐（正版 / 概念版）
 
-[快速开始](#快速开始) · [接口](#接口) · [音质](#音质) · [管理与配置](#管理与配置)
+[核心特性](#核心特性) · [快速开始](#快速开始) · [接口](#接口) · [音质](#音质) · [管理与配置](#管理与配置)
 
 </div>
 
-支持歌曲、歌单、搜索、私人漫游、播放地址与结构化歌词，内置多账号 Cookie 管理、扫码登录、自动监测和管理后台
+覆盖网易云、QQ、汽水、酷狗四平台的统一音乐 API 服务，支持单曲、歌单、搜索、私人漫游、个人歌单资料、统一响度播放地址与结构化逐字歌词，内置多账号 Cookie 池、四平台扫码登录、自动续期与管理后台
+
+## 核心特性
+
+- **四平台统一能力**：网易云、QQ、汽水、酷狗统一接入，支持单曲、歌单、歌曲/歌单搜索、私人漫游、播放地址、封面与结构化逐字歌词（YRC / QRC / KRC / TTML）
+- **四平台原生响度统一（零外部依赖）**：`type=url` 原生输出统一对齐 **`-18 LUFS`** 的相对增益 `gain`（dB）与线性峰值 `peak`，覆盖网易云、QQ、酷狗与汽水，无需部署任何外部响度分析服务
+- **酷狗双版本完整兼容**：同时支持 **酷狗概念版（`lite`）** 与 **酷狗正版（`standard`）**——双版本扫码与手动识别、同账号跨版本隔离、`/v5/login_by_token` 自动/手动续期、概念版每日自动领 VIP 并升级概念 VIP、Hi-Res 无损音质识别
+- **绑定账号资料与个人歌单**：四平台统一支持 `user_profile` 与 `user_playlist`（`all` / `liked` / `created` / `collected`）及私密歌单/「我喜欢」读取，强制通过 `X-OpenMusic-Cookie` 隔离调用，不回退公共 Cookie 池
+- **高可用多账号池**：会员音质分级选号、FM 优先账号与并发串行保护、失败冷却与自动切号、QQ/酷狗 Token 续期、QQ 官方验证冷却处理、定时监测与 Webhook 告警
+- **安全与运维保障**：默认 API Token + OpenMusic 短期签名防重放（支持后台免重启开关）、2FA、多用户、结构化接口日志、防损坏落盘与每日自动备份
 
 ## 快速开始
 
@@ -65,7 +74,7 @@ GET /api?server=netease&type=playlist&id=6907557348
 |:---|:---|:---|
 | `server` | `netease` | `netease` / `tencent` / `qishui` / `kugou` |
 | `type` | `playlist` | 见下表 |
-| `id` | `6907557348` | 资源 ID、搜索词或漫游模式，通常应显式传入 |
+| `id` | `6907557348` | 资源 ID、搜索词、漫游模式或个人歌单分类，通常应显式传入 |
 | `quality` | `standard` | 音质档位，主要用于 `type=url`，也可随曲目请求传入以生成对应播放链接 |
 | `redirect` | 关闭 | `1` 或 `true` 时，`url` 返回 302；`pic` 始终返回 302 |
 | `format` | 文本 | `type=lrc&format=json` 返回结构化歌词 |
@@ -74,23 +83,27 @@ GET /api?server=netease&type=playlist&id=6907557348
 
 | `type` | 用途 | 网易云 | QQ | 汽水 | 酷狗 |
 |:---|:---|:---:|:---:|:---:|:---:|
-| `song` / `playlist` | 单曲 / 歌单 | ✓ | ✓ | ✓ | ✓ |
+| `song` / `playlist` | 单曲 / 歌单（含绑定账号私密与「我喜欢」歌单） | ✓ | ✓ | ✓ | ✓ |
 | `search` / `search_playlist` | 搜索歌曲 / 歌单 | ✓ | ✓ | ✓ | ✓ |
+| `user_profile` / `user_playlist` | 绑定账号个人资料 / 个人歌单（需 `X-OpenMusic-Cookie`） | ✓ | ✓ | ✓ | ✓ |
 | `fm` | 私人漫游 | ✓ | ✓ | ✓ | ✓ |
-| `url` / `lrc` / `pic` | 播放地址 / 歌词 / 封面 | ✓ | ✓ | ✓ | ✓ |
+| `url` / `lrc` / `pic` | 播放地址（含统一响度） / 歌词 / 封面 | ✓ | ✓ | ✓ | ✓ |
 | `artist` | 歌手歌曲 | ✓ | — | — | — |
 | `search_dj` / `dj` / `dj_detail` / `djprogram` / `dj_hot` | 电台与节目 | ✓ | — | — | — |
 
 曲目类接口返回 JSON 数组，通常包含 `id`、`title`、`author`、`url`、`pic`、`lrc`，部分曲目附带秒级 `duration`
 
-`type=url` 默认返回播放信息，`quality` 表示实际获得的中文档位，`duration` 不可用时省略，`loudness` 无数据时为 `null`，以下为网易云响应示例
+`type=url` 默认返回播放信息，`quality` 表示实际获得的中文档位，`duration` 不可用时省略；`loudness` 全平台原生统一为 **`-18 LUFS`** 相对增益 `gain`（dB）与线性峰值 `peak`（无元数据时为 `null`），以下为响应示例
 
 ```json
 {
   "url": "https://音源地址/song.flac",
   "quality": "无损",
   "duration": 260,
-  "loudness": null
+  "loudness": {
+    "gain": -7.6,
+    "peak": 0.9886
+  }
 }
 ```
 
@@ -110,6 +123,10 @@ GET /api?server=qishui&type=url&id=汽水歌曲ID&quality=studio
 GET /api?server=kugou&type=url&id=72db6da75ffe23a3a6361bdb8f44d5f4&quality=flac
 GET /api?server=tencent&type=lrc&id=0010BrWk2SucQr
 GET /api?server=tencent&type=lrc&id=0010BrWk2SucQr&format=json
+GET /admin/openmusic?server=netease&type=user_profile
+GET /admin/openmusic?server=tencent&type=user_playlist&id=all
+GET /admin/openmusic?server=kugou&type=user_playlist&id=liked
+GET /admin/openmusic?server=qishui&type=user_profile
 ```
 
 `lrc` 默认返回 LRC 文本，`format=json` 可补充 YRC / QRC / KRC / TTML，缺少逐字时间轴时保留逐行歌词，详见 [结构化歌词](docs/FOLIA_LYRICS.md)
@@ -121,6 +138,36 @@ MetingJS 可使用以下地址模板，请求仍须经过服务端授权接入�
   var meting_api = 'https://你的域名/api?server=:server&type=:type&id=:id&auth=:auth&r=:r&redirect=1'
 </script>
 ```
+
+</details>
+
+<details>
+<summary>绑定账号个人资料与个人歌单</summary>
+
+- `/api` 与 `/admin/openmusic` 均支持四平台 `user_profile` 与 `user_playlist`，且**必须携带 `X-OpenMusic-Cookie` 请求头**，缺失时返回 `400 MUSIC_COOKIE_REQUIRED`，绝不回退后台公共 Cookie 池
+- `type=user_profile` 返回统一格式的个人资料（包含 `platform`、`userId`、`nickname`、`avatarUrl`、`vip`、`stats` 等；酷狗附带 `kugouPlatform` 标识 `lite` 或 `standard`）
+- `type=user_playlist` 可通过 `id` 筛选分类：`all`（默认）/ `liked`（我喜欢）/ `created`（自建）/ `collected`（收藏）
+- 返回项中的 `id` 可直接传入 `type=playlist` 获取曲目，支持读取绑定账号自己的私密歌单与「我喜欢」（含 QQ `fav:201`、酷狗私密歌单鉴权兜底与汽水分页拉取）
+- 绑定账号登录态失效时，四平台统一返回 `422 MUSIC_ACCOUNT_INVALID`
+
+</details>
+
+<details>
+<summary>四平台原生响度统一（-18 LUFS）</summary>
+
+所有平台 `type=url` 直接由本服务原生计算并统一响度基准，**无需部署任何外部响度分析服务或 FFmpeg**：
+
+- **统一标准**：`gain` 为相对目标响度 **`-18 LUFS`** 的增益修正值（单位 dB），`peak` 为线性峰值（`0 ~ 1+`）；播放器按 `min(10^(gain/20), 1/peak)` 施加增益即可实现跨平台听感一致且防止削波
+- **平台数据来源**：
+
+| 平台 | 原始响度来源 | 换算规则 |
+|:---|:---|:---|
+| 网易云 | 原生 ReplayGain | 直接输出 `-18 LUFS` 相对 `gain` 与线性 `peak` |
+| QQ 音乐 | 原生 `gain` / `peak` | 直接输出 `-18 LUFS` 相对 `gain` 与线性 `peak` |
+| 酷狗音乐 | `/v5/url` 的 `volume`（LUFS）与 `volume_peak`（dBFS） | `gain = -18 - volume`，`peak = 10^(volume_peak / 20)` |
+| 汽水音乐 | `track_player.video_model.volume`（LUFS + 线性峰值） | `gain = -18 - loudness`，内置元数据兜底与轻量内存缓存 |
+
+曲目本身缺少平台响度元数据时返回 `loudness: null`
 
 </details>
 
@@ -168,7 +215,7 @@ QQ 触发官方验证后冷却 1 小时，状态持久化，普通空链接或�
 
 | HTTP | 常见错误码 | 含义 |
 |:---|:---|:---|
-| `400` | 参数错误 | 平台、接口、音质或分页参数无效 |
+| `400` | `MUSIC_COOKIE_REQUIRED` / 参数错误 | 缺少个人接口必填的 `X-OpenMusic-Cookie`，或平台、接口、音质、分页参数无效 |
 | `401` | `OPENMUSIC_AUTH_REQUIRED` / `OPENMUSIC_REPLAY` | 授权缺失、无效或请求重放 |
 | `403` | `MUSIC_URL_UNAVAILABLE` | 未获得可用播放地址 |
 | `422` | `MUSIC_ACCOUNT_INVALID` / `MUSIC_VERIFICATION_REQUIRED` | 账号失效或需要官方验证 |
@@ -227,7 +274,7 @@ QQ 超级会员在内部按 `SVIP` 选择账号，酷狗 `master` 与 `viper_tap
 
 ## 管理与配置
 
-后台提供 Cookie 管理与四平台扫码登录、会员权益验证、FM 优先账号、QQ 自动续期、定时监测与 Webhook、API Token、2FA、多用户、接口日志和每日备份
+后台提供四平台 Cookie 管理与扫码登录（酷狗支持切换正版与概念版）、会员权益验证、FM 优先账号、QQ 与酷狗 Token 自动/手动续期、酷狗概念版每日自动/手动领 VIP、定时监测与 Webhook、API Token 与 OpenMusic 授权开关、2FA、多用户、结构化接口日志和每日备份
 
 | 配置 | 默认值 | 用途 |
 |:---|:---|:---|
@@ -236,7 +283,6 @@ QQ 超级会员在内部按 `SVIP` 选择账号，酷狗 `master` 与 `viper_tap
 | `ADMIN_PATH` | `admin` | 初始后台页面路径，已保存的后台路径优先 |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / `admin123` | 初始管理员账号 |
 | `QISHUI_SIGNER_URL` | 未配置 | 汽水远程签名服务地址，后台保存值优先 |
-| `LOUDNESS_SERVICE_URL` | 未配置 | 响度分析辅助服务地址，后台保存值优先 |
 
 汽水取链需要有效登录 Cookie 和远程签名服务，后台可配置签名服务地址，仅添加 Cookie 不足以获取播放地址
 
@@ -248,7 +294,7 @@ QQ 超级会员在内部按 `SVIP` 选择账号，酷狗 `master` 与 `viper_tap
 | 网易云 | 后台扫码登录，或复制完整 Cookie |
 | QQ | 后台扫码登录，或至少提供 `uin` + `qqmusic_key`，包含 `psrf_qqrefresh_token` 可用于自动续期 |
 | 汽水 | 后台扫码登录，保留 `sessionid` 等登录字段，过期后重新扫码 |
-| 酷狗 | 推荐后台扫码登录，手动添加需同时提供 `token` 与 `userid` |
+| 酷狗 | 推荐后台扫码登录（支持切换「酷狗概念版 `lite`」与「酷狗正版 `standard`」），手动添加需同时提供 `token` 与 `userid` 并选择对应版本（`KUGOU_API_PLATFORM=lite\|standard`）；同 UID 跨版本隔离保存；支持 `/v5/login_by_token` 自动与手动续期，概念版支持每日自动/手动领取免费 VIP 并升级概念 VIP（概念 VIP 按 VIP 音质选号，支持无损与 Hi-Res；蝰蛇/母带仍需正版超级 VIP） |
 
 后台接口日志记录失败分类、错误码和账号切换，重复错误会去重，QQ FM 额外记录选账号、尝试、切换与结果，方便定位推荐失败
 
@@ -266,26 +312,14 @@ X-Auth-Token: <session-token>
 </details>
 
 <details>
-<summary>响度辅助服务</summary>
-
-可选接入 [OpenMusic-Meting-Api-Audio-Loudness](https://github.com/qq01-hub/OpenMusic-Meting-Api-Audio-Loudness)，在后台监测设置或环境变量中配置完整分析地址，例如 `http://localhost:3100/analyze`
-
-配置后，`type=url` 的 JSON 响应使用标准音质音源分析响度，播放 URL 和实际音质保持原请求结果，辅助服务不可用时保留平台响度数据，`redirect=1` 不触发辅助分析
-
-酷狗将平台 `volume` 映射为 `gain`、`volume_peak` 映射为 `peak`，无可用响度信息时返回 `loudness: null`
-
-容器部署时，`localhost` 指向当前容器，同一 Docker 网络可使用 `http://meting-api-audio-loudness:3100/analyze`
-
-</details>
-
-<details>
 <summary>常见问题</summary>
 
 - **高音质被降级**：先检查后台账号权益和曲目档位，再查看响应中的实际 `quality`，有会员不代表每首歌都有所有音质
 - **公共播放返回 503**：确认平台存在已启用、有效且满足目标档位的会员账号，仅有非会员或未知权益账号不会尝试公共取链
 - **QQ 要求验证**：在后台处理官方验证或更新 Cookie，冷却中的账号会暂时跳过，其他账号仍可参与播放
+- **酷狗版本不匹配或提示登录失效**：概念版（`lite`）与正版（`standard`）Token 不可混用，添加或校验时请确认与登录来源版本一致；过期可先尝试后台续期或重新扫码
 - **汽水无法取链**：同时检查登录态与远程签名配置，音频代理也需要 API Token 和相应签名授权
-- **Cookie 无法续期**：QQ 续期依赖有效刷新凭据，续期失败或其他平台登录过期时重新扫码，不假定统一有效期
+- **Cookie 无法续期**：QQ 与酷狗续期分别依赖有效刷新凭据或未过期 Token，续期失败或其他平台登录过期时重新扫码，不假定统一有效期
 - **忘记后台路径**：查看 `DATA_DIR/config.json` 中的 `adminPath`，已有保存值优先于 `ADMIN_PATH`
 
 </details>

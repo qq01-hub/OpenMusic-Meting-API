@@ -2,7 +2,9 @@ export const isMusicAccountInvalid = (error, platform) => {
     if (error?.code === 'MUSIC_ACCOUNT_INVALID') return true
     if (Number(error?.status) === 401) return true
     if (platform === 'netease' && Number(error?.code || error?.body?.code) === 301) return true
-    if (platform === 'kugou' && Number(error?.code || error?.error_code) === 35005) return true
+    if (platform === 'tencent' && [1000, 104400, 104401].includes(Number(error?.code))) return true
+    if (platform === 'qishui' && Number(error?.statusCode) === 1000016) return true
+    if (platform === 'kugou' && [35005, 20018].includes(Number(error?.code || error?.error_code))) return true
     const message = [error?.message, error?.msg, error?.error, error?.body?.message, error?.payload?.errmsg, error?.payload?.msg]
         .filter(value => typeof value === 'string').join(' ')
     return /登录态.*(?:无效|过期)|登录.*(?:失效|过期)|未登录|需要登录|请.*登录|(?:cookie|token).*(?:无效|失效|过期)|not logged in|login required|need login|(?:cookie|session|token).*(?:expired|invalid)/iu.test(message)
