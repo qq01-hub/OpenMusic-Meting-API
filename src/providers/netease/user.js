@@ -173,8 +173,9 @@ export const get_user_playlists = async (filter = '', cookie = '') => {
     return filterUserPlaylists(items, filter)
 }
 
-const MAX_USER_CLOUD_SONGS = 500
+const MAX_USER_CLOUD_SONGS = 5000
 const USER_CLOUD_PAGE_SIZE = 200
+const USER_CLOUD_CONCURRENCY = 4
 
 export const map_user_cloud_song = (item = {}) => {
     if (!item || typeof item !== 'object') return null
@@ -216,65 +217,140 @@ export const map_user_cloud_song = (item = {}) => {
     }
 }
 
+const fetch_user_cloud_page = async (cookie, limit, offset) => {
+    const res = await request(
+        'POST',
+        'https://music.163.com/weapi/v1/cloud/get',
+        { limit, offset },
+        { crypto: 'weapi', cookie }
+    )
+    const code = Number(res?.code)
+    if (code === 301) {
+        throw invalidAccountError(res?.message || res?.msg || '网易云账号登录已失效，请重新登录')
+    }
+    if (code !== 200) {
+        throw new Error(res?.message || res?.msg || `网易云云盘接口返回异常 (${code})`)
+    }
+    return {
+        total: Number(res?.count ?? 0) || 0,
+        size: Number(res?.size ?? 0) || 0,
+        maxSize: Number(res?.maxSize ?? 0) || 0,
+        hasMore: Boolean(res?.hasMore),
+        batch: Array.isArray(res?.data) ? res.data : [],
+    }
+}
+
 export const get_user_cloud = async (cookie = '', options = {}) => {
     const parsed = parseCookieString(cookie)
     if (!parsed.MUSIC_U) {
         throw invalidAccountError('网易云 Cookie 缺少 MUSIC_U 登录凭证')
     }
-    const maxSongs = Math.max(1, Math.min(MAX_USER_CLOUD_SONGS, Number(options.maxSongs) || MAX_USER_CLOUD_SONGS))
-    const pageSize = Math.max(1, Math.min(USER_CLOUD_PAGE_SIZE, Number(options.limit) || USER_CLOUD_PAGE_SIZE))
+    const requestedLimit = Number(options.limit ?? options.maxSongs)
+    const maxSongs = Math.max(
+        1,
+        Math.min(MAX_USER_CLOUD_SONGS, Number.isFinite(requestedLimit) && requestedLimit > 0 ? requestedLimit : MAX_USER_CLOUD_SONGS)
+    )
     const initialOffset = Math.max(0, Number(options.offset) || 0)
-    const explicitSinglePage = options.limit !== undefined || options.offset !== undefined
-    const maxPages = explicitSinglePage ? 1 : Math.ceil(maxSongs / pageSize)
 
     const songs = []
     const seen = new Set()
-    let total = 0
-    let size = 0
-    let maxSize = 0
-    let hasMore = false
+    let rawConsumed = 0
+    let stoppedEarly = false
 
-    for (let page = 0; page < maxPages; page += 1) {
-        const offset = initialOffset + page * pageSize
-        const res = await request(
-            'POST',
-            'https://music.163.com/weapi/v1/cloud/get',
-            { limit: pageSize, offset },
-            { crypto: 'weapi', cookie }
-        )
-        const code = Number(res?.code)
-        if (code === 301) {
-            throw invalidAccountError(res?.message || res?.msg || '网易云账号登录已失效，请重新登录')
-        }
-        if (code !== 200) {
-            throw new Error(res?.message || res?.msg || `网易云云盘接口返回异常 (${code})`)
-        }
-        if (page === 0) {
-            total = Number(res?.count ?? 0) || 0
-            size = Number(res?.size ?? 0) || 0
-            maxSize = Number(res?.maxSize ?? 0) || 0
-        }
-        const batch = Array.isArray(res?.data) ? res.data : []
+    const appendBatch = (batch) => {
         for (const raw of batch) {
+            if (songs.length >= maxSongs) break
+            rawConsumed += 1
             const mapped = map_user_cloud_song(raw)
             if (mapped && !seen.has(mapped.id)) {
                 seen.add(mapped.id)
                 songs.push(mapped)
-                if (songs.length >= maxSongs) break
             }
         }
-        hasMore = Boolean(res?.hasMore)
-        if (!hasMore || batch.length < pageSize || songs.length >= maxSongs) break
     }
 
-    const totalCount = Math.max(total, songs.length)
+    const firstLimit = Math.min(USER_CLOUD_PAGE_SIZE, maxSongs)
+    const firstPage = await fetch_user_cloud_page(cookie, firstLimit, initialOffset)
+    const total = firstPage.total
+    const size = firstPage.size
+    const maxSize = firstPage.maxSize
+    let lastHasMore = firstPage.hasMore
+    appendBatch(firstPage.batch)
+
+    if (lastHasMore && firstPage.batch.length > 0 && songs.length < maxSongs) {
+        if (total > initialOffset + rawConsumed) {
+            const targetTotal = Math.min(total - initialOffset, maxSongs)
+            const jobs = []
+            for (let rel = rawConsumed; rel < targetTotal; rel += USER_CLOUD_PAGE_SIZE) {
+                jobs.push({
+                    offset: initialOffset + rel,
+                    limit: Math.min(USER_CLOUD_PAGE_SIZE, targetTotal - rel),
+                })
+            }
+            for (let i = 0; i < jobs.length && songs.length < maxSongs; i += USER_CLOUD_CONCURRENCY) {
+                const wave = jobs.slice(i, i + USER_CLOUD_CONCURRENCY)
+                const outcomes = await Promise.allSettled(
+                    wave.map((job) => fetch_user_cloud_page(cookie, job.limit, job.offset))
+                )
+                let waveHalted = false
+                for (const outcome of outcomes) {
+                    if (outcome.status === 'rejected') {
+                        if (outcome.reason?.code === 'MUSIC_ACCOUNT_INVALID') {
+                            throw outcome.reason
+                        }
+                        stoppedEarly = true
+                        waveHalted = true
+                        break
+                    }
+                    const pageRes = outcome.value
+                    appendBatch(pageRes.batch)
+                    lastHasMore = pageRes.hasMore
+                    if (!pageRes.hasMore || pageRes.batch.length === 0 || songs.length >= maxSongs) {
+                        waveHalted = true
+                        break
+                    }
+                }
+                if (waveHalted) break
+            }
+        } else {
+            while (lastHasMore && songs.length < maxSongs) {
+                const remaining = maxSongs - songs.length
+                const nextLimit = Math.min(USER_CLOUD_PAGE_SIZE, remaining)
+                try {
+                    const pageRes = await fetch_user_cloud_page(cookie, nextLimit, initialOffset + rawConsumed)
+                    if (pageRes.batch.length === 0) {
+                        lastHasMore = false
+                        break
+                    }
+                    appendBatch(pageRes.batch)
+                    lastHasMore = pageRes.hasMore
+                    if (pageRes.batch.length < nextLimit) break
+                } catch (error) {
+                    if (error?.code === 'MUSIC_ACCOUNT_INVALID') throw error
+                    stoppedEarly = true
+                    break
+                }
+            }
+        }
+    }
+
+    const nextOffset = initialOffset + rawConsumed
+    const hitCap = songs.length >= maxSongs
+    const hasMore = stoppedEarly
+        ? true
+        : (hitCap ? (Boolean(lastHasMore) || nextOffset < total) : Boolean(lastHasMore))
+    const totalCount = (!hasMore && !stoppedEarly)
+        ? Math.max(initialOffset + songs.length, rawConsumed > 0 ? nextOffset : total)
+        : Math.max(total, nextOffset, initialOffset + songs.length)
     return {
         platform: 'netease',
         songs,
         total: totalCount,
         size,
         maxSize,
-        hasMore: hasMore || (initialOffset + songs.length < totalCount),
+        offset: initialOffset,
+        nextOffset,
+        hasMore,
     }
 }
 

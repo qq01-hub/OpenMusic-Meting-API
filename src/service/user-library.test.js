@@ -644,4 +644,144 @@ describe('四平台 user_profile 与 user_playlist 能力', () => {
             code: 'MUSIC_ACCOUNT_INVALID',
         })
     })
+
+    it('网易云云盘：突破 500 条限制并支持超过 500 首并发有序拉取、显式分页与中途异常降级', async () => {
+        const app = createTestApp()
+        const netease = new Providers().get('netease')
+        const totalSongs = 650
+
+        const makeCloudItem = (idx) => ({
+            songId: 100000 + idx,
+            songName: `云盘曲目 ${idx + 1}`,
+            artist: `歌手 ${idx + 1}`,
+            album: `专辑 ${idx + 1}`,
+            fileSize: 10_000_000,
+            bitrate: 320,
+            simpleSong: {
+                id: 100000 + idx,
+                name: `云盘曲目 ${idx + 1}`,
+                ar: [{ name: `歌手 ${idx + 1}` }],
+                al: { name: `专辑 ${idx + 1}`, picUrl: `https://p1.music.126.net/${idx}.jpg` },
+                dt: 210000,
+            },
+        })
+
+        // 模拟 NetEase /weapi/v1/cloud/get 分页：通过自定义 request mock 验证并发波次顺序与显式 offset/limit
+        const weapiCalls = []
+        let pageIdx = 0
+        vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+            const callNo = pageIdx++
+            // 顺序按 0, 200, 400, 600 返回对应切片；为验证并发保序，故意让第 2 页比第 3 页慢一点
+            const offsets = [0, 200, 400, 600]
+            const offset = offsets[callNo] ?? 600
+            const limit = callNo === 3 ? 50 : 200
+            weapiCalls.push({ callNo, offset, limit, bodyLen: String(init?.body || '').length })
+            if (callNo === 1) {
+                await new Promise((resolve) => setTimeout(resolve, 25))
+            }
+            const end = Math.min(totalSongs, offset + limit)
+            const data = []
+            for (let i = offset; i < end; i += 1) data.push(makeCloudItem(i))
+            return {
+                ok: true,
+                json: async () => ({
+                    code: 200,
+                    count: totalSongs,
+                    size: '16213501542',
+                    maxSize: '107374182400',
+                    hasMore: end < totalSongs,
+                    data,
+                }),
+            }
+        }))
+
+        const fullRes = await app.request('/admin/openmusic?server=netease&type=user_cloud', {
+            headers: {
+                Authorization: 'Bearer test-token',
+                'X-OpenMusic-Cookie': 'MUSIC_U=valid-cloud-cookie',
+            },
+        })
+        expect(fullRes.status).toBe(200)
+        const fullPayload = await fullRes.json()
+        expect(fullPayload.songs).toHaveLength(650)
+        expect(fullPayload.total).toBe(650)
+        expect(fullPayload.offset).toBe(0)
+        expect(fullPayload.nextOffset).toBe(650)
+        expect(fullPayload.hasMore).toBe(false)
+        // 验证并发回包仍严格按页序排列（第 1 页在前，第 4 页在末）
+        expect(fullPayload.songs[0].id).toBe('100000')
+        expect(fullPayload.songs[200].id).toBe('100200')
+        expect(fullPayload.songs[649].id).toBe('100649')
+        expect(weapiCalls).toHaveLength(4)
+
+        // 显式分页 offset=200&limit=250（走 200 + 50 两页）
+        let pagedCall = 0
+        vi.stubGlobal('fetch', vi.fn(async () => {
+            const idx = pagedCall++
+            const start = idx === 0 ? 200 : 400
+            const count = idx === 0 ? 200 : 50
+            const data = Array.from({ length: count }, (_, i) => makeCloudItem(start + i))
+            return {
+                ok: true,
+                json: async () => ({
+                    code: 200,
+                    count: totalSongs,
+                    size: '16213501542',
+                    maxSize: '107374182400',
+                    hasMore: start + count < totalSongs,
+                    data,
+                }),
+            }
+        }))
+        const pagedRes = await app.request('/admin/openmusic?server=netease&type=user_cloud&offset=200&limit=250', {
+            headers: {
+                Authorization: 'Bearer test-token',
+                'X-OpenMusic-Cookie': 'MUSIC_U=valid-cloud-cookie',
+            },
+        })
+        expect(pagedRes.status).toBe(200)
+        const pagedPayload = await pagedRes.json()
+        expect(pagedPayload.songs).toHaveLength(250)
+        expect(pagedPayload.offset).toBe(200)
+        expect(pagedPayload.nextOffset).toBe(450)
+        expect(pagedPayload.total).toBe(650)
+        expect(pagedPayload.hasMore).toBe(true)
+
+        // 非法分页参数拦截
+        const badLimit = await app.request('/admin/openmusic?server=netease&type=user_cloud&limit=5001', {
+            headers: {
+                Authorization: 'Bearer test-token',
+                'X-OpenMusic-Cookie': 'MUSIC_U=valid-cloud-cookie',
+            },
+        })
+        expect(badLimit.status).toBe(400)
+
+        // 中途某页遇到临时错误时保留已拉取曲目并标记 hasMore=true
+        let failCall = 0
+        vi.stubGlobal('fetch', vi.fn(async () => {
+            const idx = failCall++
+            if (idx === 0) {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        code: 200,
+                        count: 450,
+                        size: '100',
+                        maxSize: '1000',
+                        hasMore: true,
+                        data: Array.from({ length: 200 }, (_, i) => makeCloudItem(i)),
+                    }),
+                }
+            }
+            return {
+                ok: true,
+                json: async () => ({ code: 405, message: '操作频繁' }),
+            }
+        }))
+        const partial = await netease.handle('user_cloud', '', 'MUSIC_U=valid-cloud-cookie')
+        expect(partial.songs).toHaveLength(200)
+        expect(partial.total).toBe(450)
+        expect(partial.nextOffset).toBe(200)
+        expect(partial.hasMore).toBe(true)
+    })
 })

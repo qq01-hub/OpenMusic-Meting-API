@@ -78,8 +78,9 @@ export default async (ctx) => {
 
     const pagination = parseNeteasePagination(query, server, type)
     if (pagination === null) {
+        const limitHint = type === 'user_cloud' ? '1-5000' : '1-100'
         ctx.status(400)
-        return ctx.json({ status: 400, message: '分页参数不合法：limit 为 1-100，page 从 1 开始，offset 从 0 开始' })
+        return ctx.json({ status: 400, message: `分页参数不合法：limit 为 ${limitHint}，page 从 1 开始，offset 从 0 开始` })
     }
 
     let cookie = explicitCookie
