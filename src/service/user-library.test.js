@@ -40,7 +40,7 @@ describe('绑定账号个人信息与个人歌单路由隔离', () => {
             isValid: true,
         })
 
-        for (const type of ['user_profile', 'user_playlist']) {
+        for (const type of ['user_profile', 'user_playlist', 'user_cloud']) {
             const res = await app.request(`/api?server=netease&type=${type}`)
             expect(res.status).toBe(400)
             expect(await res.json()).toMatchObject({
@@ -538,5 +538,110 @@ describe('四平台 user_profile 与 user_playlist 能力', () => {
         const cookie = 'KUGOU_API_PLATFORM=lite; token=std-token; userid=1991974297; dfid=df1'
         await expect(kugou.handle('user_profile', '', cookie)).rejects.toMatchObject({ code: 'MUSIC_ACCOUNT_INVALID' })
         await expect(kugou.handle('user_playlist', 'all', cookie)).rejects.toMatchObject({ code: 'MUSIC_ACCOUNT_INVALID' })
+    })
+
+    it('网易云云盘：支持 user_cloud 曲目映射、未匹配自传音频兜底及 301 登录失效映射', async () => {
+        const app = createTestApp()
+        const netease = new Providers().get('netease')
+        expect(netease.support_type).toContain('user_cloud')
+
+        vi.stubGlobal('fetch', vi.fn(async (url) => {
+            const href = String(url)
+            if (href.includes('/weapi/v1/cloud/get')) {
+                return {
+                    ok: true,
+                    json: async () => ({
+                        code: 200,
+                        count: 2,
+                        size: '52428800',
+                        maxSize: '107374182400',
+                        hasMore: false,
+                        data: [
+                            {
+                                songId: 186016,
+                                songName: '晴天',
+                                artist: '周杰伦',
+                                album: '叶惠美',
+                                fileSize: 31457280,
+                                bitrate: 999,
+                                addTime: 1700000000000,
+                                simpleSong: {
+                                    id: 186016,
+                                    name: '晴天',
+                                    ar: [{ name: '周杰伦' }],
+                                    al: { name: '叶惠美', picUrl: 'http://p1.music.126.net/qingtian.jpg' },
+                                    dt: 269000,
+                                },
+                            },
+                            {
+                                songId: 999000111,
+                                songName: '',
+                                fileName: '私人翻唱Demo.flac',
+                                artist: '未知',
+                                album: '未知',
+                                fileSize: 20971520,
+                                bitrate: 900,
+                                simpleSong: null,
+                            },
+                        ],
+                    }),
+                }
+            }
+            throw new Error(`unexpected url: ${href}`)
+        }))
+
+        const res = await app.request('/admin/openmusic?server=netease&type=user_cloud', {
+            headers: {
+                Authorization: 'Bearer test-token',
+                'X-OpenMusic-Cookie': 'MUSIC_U=valid-cloud-cookie',
+            },
+        })
+        expect(res.status).toBe(200)
+        const payload = await res.json()
+        expect(payload).toMatchObject({
+            platform: 'netease',
+            total: 2,
+            size: 52428800,
+            maxSize: 107374182400,
+            hasMore: false,
+        })
+        expect(payload.songs).toHaveLength(2)
+        expect(payload.songs[0]).toMatchObject({
+            id: '186016',
+            title: '晴天',
+            author: '周杰伦',
+            album: '叶惠美',
+            pic: 'https://p1.music.126.net/qingtian.jpg',
+            duration: 269000,
+            isCloud: true,
+            source: 'netease',
+        })
+        expect(payload.songs[1]).toMatchObject({
+            id: '999000111',
+            title: '私人翻唱Demo',
+            author: '未知歌手',
+            album: '',
+            pic: '',
+            isCloud: true,
+            source: 'netease',
+        })
+
+        // 缺少 MUSIC_U 或上游 301 返回 422 MUSIC_ACCOUNT_INVALID
+        const missingMusicU = await app.request('/admin/openmusic?server=netease&type=user_cloud', {
+            headers: {
+                Authorization: 'Bearer test-token',
+                'X-OpenMusic-Cookie': 'NMTID=only-anon',
+            },
+        })
+        expect(missingMusicU.status).toBe(422)
+        expect(await missingMusicU.json()).toMatchObject({ code: 'MUSIC_ACCOUNT_INVALID' })
+
+        vi.stubGlobal('fetch', vi.fn(async () => ({
+            ok: true,
+            json: async () => ({ code: 301, msg: '需要登录' }),
+        })))
+        await expect(netease.handle('user_cloud', '', 'MUSIC_U=expired')).rejects.toMatchObject({
+            code: 'MUSIC_ACCOUNT_INVALID',
+        })
     })
 })

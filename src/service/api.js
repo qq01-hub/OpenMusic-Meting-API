@@ -13,7 +13,7 @@ import { createTencentFmLogger } from './tencent-fm-log.js'
 import cookieMonitor from '../admin/cookie-monitor.js'
 
 const MAX_URL_FAILOVER_RETRIES = 3
-const USER_SCOPED_TYPES = new Set(['user_profile', 'user_playlist'])
+const USER_SCOPED_TYPES = new Set(['user_profile', 'user_playlist', 'user_cloud'])
 const tencentFmQueues = new Map()
 
 const runTencentFmSerialized = async (cookieId, task) => {
@@ -510,7 +510,7 @@ export default async (ctx) => {
         return ctx.text(lyricFormat(data.lyric, data.tlyric || ''))
     }
 
-    if (type === 'user_profile') {
+    if (type === 'user_profile' || type === 'user_cloud') {
         return ctx.json(data)
     }
 

@@ -173,6 +173,111 @@ export const get_user_playlists = async (filter = '', cookie = '') => {
     return filterUserPlaylists(items, filter)
 }
 
+const MAX_USER_CLOUD_SONGS = 500
+const USER_CLOUD_PAGE_SIZE = 200
+
+export const map_user_cloud_song = (item = {}) => {
+    if (!item || typeof item !== 'object') return null
+    const simple = item.simpleSong && typeof item.simpleSong === 'object' ? item.simpleSong : {}
+    const id = text(item.songId || simple.id)
+    if (!/^\d+$/.test(id)) return null
+
+    const rawFileTitle = text(item.fileName).replace(/\.[^.]{1,10}$/, '')
+    const title = text(item.songName || simple.name || rawFileTitle) || '未知歌曲'
+
+    const simpleArtists = Array.isArray(simple.ar)
+        ? simple.ar.map((artist) => text(artist?.name)).filter(Boolean).join(' / ')
+        : ''
+    const rawArtist = text(item.artist)
+    const artist = simpleArtists || (rawArtist && rawArtist !== '未知' ? rawArtist : '') || '未知歌手'
+
+    const rawAlbum = text(item.album)
+    const album = text(simple.al?.name) || (rawAlbum && rawAlbum !== '未知' ? rawAlbum : '')
+    const pic = httpsUrl(simple.al?.picUrl || item.picUrl)
+    const duration = Number(simple.dt || 0) || 0
+    const fileSize = Number(item.fileSize || 0) || 0
+    const bitrate = Number(item.bitrate || 0) || 0
+    const addTime = Number(item.addTime || 0) || 0
+
+    return {
+        id,
+        title,
+        author: artist,
+        album,
+        pic,
+        ...(duration > 0 ? { duration } : {}),
+        ...(fileSize > 0 ? { fileSize } : {}),
+        ...(bitrate > 0 ? { bitrate } : {}),
+        ...(addTime > 0 ? { addTime } : {}),
+        isCloud: true,
+        url: id,
+        lrc: id,
+        source: 'netease',
+    }
+}
+
+export const get_user_cloud = async (cookie = '', options = {}) => {
+    const parsed = parseCookieString(cookie)
+    if (!parsed.MUSIC_U) {
+        throw invalidAccountError('网易云 Cookie 缺少 MUSIC_U 登录凭证')
+    }
+    const maxSongs = Math.max(1, Math.min(MAX_USER_CLOUD_SONGS, Number(options.maxSongs) || MAX_USER_CLOUD_SONGS))
+    const pageSize = Math.max(1, Math.min(USER_CLOUD_PAGE_SIZE, Number(options.limit) || USER_CLOUD_PAGE_SIZE))
+    const initialOffset = Math.max(0, Number(options.offset) || 0)
+    const explicitSinglePage = options.limit !== undefined || options.offset !== undefined
+    const maxPages = explicitSinglePage ? 1 : Math.ceil(maxSongs / pageSize)
+
+    const songs = []
+    const seen = new Set()
+    let total = 0
+    let size = 0
+    let maxSize = 0
+    let hasMore = false
+
+    for (let page = 0; page < maxPages; page += 1) {
+        const offset = initialOffset + page * pageSize
+        const res = await request(
+            'POST',
+            'https://music.163.com/weapi/v1/cloud/get',
+            { limit: pageSize, offset },
+            { crypto: 'weapi', cookie }
+        )
+        const code = Number(res?.code)
+        if (code === 301) {
+            throw invalidAccountError(res?.message || res?.msg || '网易云账号登录已失效，请重新登录')
+        }
+        if (code !== 200) {
+            throw new Error(res?.message || res?.msg || `网易云云盘接口返回异常 (${code})`)
+        }
+        if (page === 0) {
+            total = Number(res?.count ?? 0) || 0
+            size = Number(res?.size ?? 0) || 0
+            maxSize = Number(res?.maxSize ?? 0) || 0
+        }
+        const batch = Array.isArray(res?.data) ? res.data : []
+        for (const raw of batch) {
+            const mapped = map_user_cloud_song(raw)
+            if (mapped && !seen.has(mapped.id)) {
+                seen.add(mapped.id)
+                songs.push(mapped)
+                if (songs.length >= maxSongs) break
+            }
+        }
+        hasMore = Boolean(res?.hasMore)
+        if (!hasMore || batch.length < pageSize || songs.length >= maxSongs) break
+    }
+
+    const totalCount = Math.max(total, songs.length)
+    return {
+        platform: 'netease',
+        songs,
+        total: totalCount,
+        size,
+        maxSize,
+        hasMore: hasMore || (initialOffset + songs.length < totalCount),
+    }
+}
+
 export const set_user_favorite = async (trackId, like, cookie = '') => {
     const parsed = parseCookieString(cookie)
     if (!parsed.MUSIC_U) {
