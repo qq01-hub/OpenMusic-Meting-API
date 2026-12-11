@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { dbfsToLinearPeak, lufsToReplayGain, normalizeLoudness } from '../../quality.js'
+import { mapAlbumResult } from '../album-result.js'
 import { generateQishuiSignatureHeaders, isQishuiRemoteSignerConfigured } from './signature.js'
 
 const PUBLIC_SEARCH = 'https://api-vehicle.volcengine.com/v2/search/type'
@@ -488,6 +489,89 @@ const get_search_playlists = async (keyword, cookie) => {
         const json = await requestJson(urlWithParams(`${PC_API}/luna/pc/search/mixed`, params), { cookie })
         return collectPlaylists(json)
     } catch (error) { console.warn('[Qishui] 混合搜索歌单失败:', error.message); return [] }
+}
+
+const mapQishuiAlbum = (album) => {
+    const base = object(album.base_info, album)
+    const display = object(album.display_info)
+    return mapAlbumResult({
+        id: base.id || base.album_id || album.id || album.album_id,
+        title: base.name || base.title || album.name || album.title,
+        author: artistText(base.artist, base.artists, base.author, base.authors,
+            album.artist, album.artists, album.related_info?.artist_links, album.related_artists),
+        pic: firstUrl([display.cover, display.cover_url, base.cover_url, base.cover, base.url_cover,
+            album.cover_url, album.cover, album.url_cover]),
+        trackCount: base.track_count ?? base.count_tracks ?? base.song_count ?? album.track_count,
+        publishTime: base.publish_time || base.release_time || base.release_date || album.publish_time,
+        company: base.company || album.company,
+        source: 'qishui',
+    })
+}
+
+const collectAlbums = (payload) => {
+    const albums = new Map()
+    const add = (album) => {
+        if (!album || typeof album !== 'object') return
+        const result = mapQishuiAlbum(album)
+        if (result && !albums.has(result.id)) albums.set(result.id, result)
+    }
+    const visit = (node, depth = 0) => {
+        if (!node || typeof node !== 'object' || depth > 8 || albums.size >= 30) return
+        if (Array.isArray(node)) {
+            node.slice(0, 200).forEach(item => visit(item, depth + 1))
+            return
+        }
+        const album = node.album || node.entity?.album
+        if (album) {
+            add(album)
+            return
+        }
+        for (const item of array(node.albums, node.album_list).slice(0, 30)) {
+            add(item?.album || item?.entity?.album || item)
+        }
+        Object.values(node).slice(0, 200).forEach(item => visit(item, depth + 1))
+    }
+    visit(payload)
+    return [...albums.values()].slice(0, 30)
+}
+
+const get_search_albums = async (keyword, cookie) => {
+    if (!text(keyword)) return []
+    const params = pcParams({ q: text(keyword), cursor: '0', count: 30, search_method: 'input', search_scene: '' })
+    const primary = await requestJson(urlWithParams(`${PC_API}/luna/pc/search/album`, params), { cookie })
+        .catch(() => null)
+    const albums = collectAlbums(primary)
+    if (albums.length) return albums
+
+    const mixed = await requestJson(urlWithParams(`${PC_API}/luna/pc/search/mixed`, params), { cookie })
+    return collectAlbums(mixed)
+}
+
+const get_album = async (id, cookie) => {
+    const albumId = text(id)
+    if (!/^[a-z0-9_-]{1,64}$/i.test(albumId)) return []
+    let json
+    try {
+        json = await requestJson(urlWithParams(`${PC_API}/luna/pc/album/detail`, pcParams({ album_id: albumId })), { cookie })
+    } catch (error) {
+        if (error?.status !== 404) throw error
+        const params = pcParams({ version_name: '3.6.0', version_code: '30060000' })
+        json = await requestJson(urlWithParams(`${PC_API}/luna/pc/albums/${encodeURIComponent(albumId)}`, params), {
+            cookie,
+            headers: { 'User-Agent': PLAYLIST_WEB_UA },
+        })
+    }
+    const data = object(json.data, json)
+    const album = object(data.album, data.album_info, data.entity?.album, json.album)
+    const metadata = mapQishuiAlbum({ id: albumId, ...album })
+    const tracks = [data.tracks, data.track_list, data.songs, album.tracks, album.related_tracks?.tracks]
+        .find(Array.isArray) ?? collectMedia(json)
+
+    return tracks.map(mapMedia).filter(Boolean).map(track => ({
+        ...track,
+        album: track.album || metadata?.title || '',
+        pic: track.pic || metadata?.pic || '',
+    }))
 }
 
 const get_playlist = async (id, cookie) => {
@@ -1181,7 +1265,7 @@ const get_user_playlists = async (filter = '', cookie = '') => {
     return filterQishuiPlaylists(results, mode)
 }
 
-const support_type = ['url', 'lrc', 'song', 'pic', 'search', 'playlist', 'search_playlist', 'fm', 'user_profile', 'user_playlist']
+const support_type = ['url', 'lrc', 'song', 'pic', 'search', 'playlist', 'search_playlist', 'album', 'search_album', 'fm', 'user_profile', 'user_playlist']
 
 const handle = async (type, id, cookie = '', options = {}) => {
     if (type === 'search') return get_search_songs(id, cookie)
@@ -1191,6 +1275,8 @@ const handle = async (type, id, cookie = '', options = {}) => {
     if (type === 'url') return get_song_url(id, cookie, options)
     if (type === 'playlist') return get_playlist(id, cookie)
     if (type === 'search_playlist') return get_search_playlists(id, cookie)
+    if (type === 'album') return get_album(id, cookie)
+    if (type === 'search_album') return get_search_albums(id, cookie)
     if (type === 'fm') return get_personal_fm(id, cookie)
     if (type === 'user_profile') return get_user_profile(cookie)
     if (type === 'user_playlist') return get_user_playlists(id, cookie)

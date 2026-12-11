@@ -195,4 +195,4 @@ const get_playlist = async (id, cookie = '') => {
 }
 
 
-export { get_playlist }
+export { get_playlist, map_song }

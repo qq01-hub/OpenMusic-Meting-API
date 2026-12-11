@@ -527,9 +527,11 @@ export default async (ctx) => {
                 let linkType = i
                 if (i === 'url') {
                     if (type === 'search_playlist' || type === 'user_playlist') linkType = 'playlist'
+                    else if (type === 'search_album') linkType = 'album'
                     else if (type === 'dj_hot' || type === 'dj_detail' || type === 'search_dj') linkType = 'dj'
                 }
-                x[i] = `${get_url(ctx)}?server=${server}&type=${linkType}&id=${_}${qualityParam}${fmParam}${redirectParam}`
+                const linkId = linkType === 'album' ? encodeURIComponent(_) : _
+                x[i] = `${get_url(ctx)}?server=${server}&type=${linkType}&id=${linkId}${qualityParam}${fmParam}${redirectParam}`
             }
         }
         return x

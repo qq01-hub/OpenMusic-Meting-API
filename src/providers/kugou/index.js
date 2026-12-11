@@ -1,5 +1,6 @@
 import crypto from 'crypto-browserify'
 import { dbfsToLinearPeak, lufsToReplayGain } from '../../quality.js'
+import { mapAlbumResult } from '../album-result.js'
 import { kugouRsaEncrypt } from './crypto.js'
 import { prepareKugouAudioCookie, registerKugouDevice } from './device.js'
 
@@ -280,6 +281,76 @@ const searchPlaylist = async (keyword, cookie) => {
   })
   const list = data?.data?.lists || data?.data?.info || data?.lists || []
   return Array.isArray(list) ? list.map(mapKugouPlaylist).filter((item) => item.id) : []
+}
+
+const searchAlbum = async (keyword, cookie) => {
+  if (!text(keyword)) return []
+  const profile = resolveKugouProfile(cookie)
+  const data = await requestKugou('/v1/search/album', {
+    params: {
+      keyword: text(keyword), page: 1, pagesize: 30, platform: 'AndroidFilter',
+      iscorrection: 1, category: '1', sorttype: 0, searchsong: 0,
+    },
+    cookie, profile,
+    headers: { 'x-router': 'complexsearch.kugou.com' },
+  })
+  const list = data?.data?.lists || data?.data?.info
+  if (!Array.isArray(list)) return []
+  return list.filter(Boolean).map(item => mapAlbumResult({
+    id: item.albumid || item.album_id || item.id,
+    title: item.albumname || item.album_name || item.name || item.title,
+    author: item.singer || item.singername || item.singer_name || item.author_name,
+    pic: imageUrl(item.img || item.image || item.imgurl || item.pic || item.cover || item.album_img),
+    trackCount: item.songcount ?? item.song_count ?? item.audio_count ?? item.trackCount,
+    publishTime: item.publishtime || item.publish_time || item.publish_date || item.publishtime_str,
+    company: item.company,
+    source: 'kugou',
+  })).filter(Boolean)
+}
+
+const album = async (id, cookie) => {
+  const albumId = text(id)
+  if (!/^[1-9]\d*$/.test(albumId)) return []
+
+  const profile = resolveKugouProfile(cookie)
+  const songs = []
+  let pagesize = 100
+  const requestPage = (page) => requestKugou('/v1/album_audio/lite', {
+    method: 'POST',
+    body: { album_id: albumId, is_buy: '', page, pagesize },
+    cookie, profile,
+    headers: { 'x-router': 'openapi.kugou.com', 'kg-tid': '255' },
+  })
+  for (let page = 1; page <= 3; page++) {
+    let data
+    try {
+      data = await requestPage(page)
+    } catch (error) {
+      if (page !== 1 || Number(error?.code) !== 20010) throw error
+      // 部分酷狗客户端将专辑接口的每页上限设为 50
+      pagesize = 50
+      data = await requestPage(page)
+    }
+    const payload = data?.data
+    const list = Array.isArray(payload) ? payload : [
+      payload?.list, payload?.audio_list, payload?.info, payload?.lists,
+      payload?.songs, payload?.songlist, payload?.song_list,
+    ].find(Array.isArray) || []
+    const batch = list.slice(0, pagesize).filter(Boolean).map(item => {
+      const info = item.audio_info
+      const track = { ...item, ...info, ...item.base, ...info?.base }
+      const albumInfo = track.album_info || track.albuminfo || payload?.album_info || payload?.albuminfo
+      return mapKugouSong({
+        ...track,
+        album_name: track.album_name || track.albumName || track.AlbumName || track.albumname
+          || albumInfo?.name || albumInfo?.album_name || albumInfo?.albumname,
+        album_img: track.album_img || albumInfo?.img || albumInfo?.image || albumInfo?.cover,
+      })
+    })
+    songs.push(...batch.filter(song => song.id))
+    if (list.length < pagesize || (Number(payload?.total) > 0 && page * pagesize >= Number(payload.total))) break
+  }
+  return songs
 }
 
 export const buildKugouFmRequest = (cookie = {}, clienttime = Date.now(), profile = resolveKugouProfile(cookie)) => {
@@ -1372,6 +1443,8 @@ const handle = async (type, id, rawCookie = '', options = {}) => {
   if (type === 'song') return song(id, cookie)
   if (type === 'playlist') return playlist(id, cookie)
   if (type === 'search_playlist') return searchPlaylist(id, cookie)
+  if (type === 'album') return album(id, cookie)
+  if (type === 'search_album') return searchAlbum(id, cookie)
   if (type === 'url') return audioUrl(id, options.quality || 'standard', cookie)
   if (type === 'lrc') return lyric(id, cookie)
   if (type === 'pic') return (await audioUrl(id, 'standard', cookie)).pic || ''
@@ -1381,6 +1454,6 @@ const handle = async (type, id, rawCookie = '', options = {}) => {
   return []
 }
 
-const support_type = ['url', 'pic', 'lrc', 'song', 'playlist', 'search', 'search_playlist', 'fm', 'user_profile', 'user_playlist']
+const support_type = ['url', 'pic', 'lrc', 'song', 'playlist', 'album', 'search', 'search_playlist', 'search_album', 'fm', 'user_profile', 'user_playlist']
 
 export default { register: (ctx) => ctx.register('kugou', { handle, support_type, setFavorite: setKugouUserFavorite }) }

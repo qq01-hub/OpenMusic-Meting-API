@@ -38,19 +38,23 @@ export const fetchQQSearch = async (query, searchType, cookie = '') => {
     }
 
     const url = changeUrlQuery({ data: JSON.stringify(data) }, 'https://u.y.qq.com/cgi-bin/musicu.fcg')
-    const result = await fetch(url, {
-        headers: {
-            Referer: 'https://y.qq.com/',
-            'User-Agent': 'Mozilla/5.0',
-            Cookie: cookie,
-        },
-    })
-    const json = await result.json()
+    const headers = { Referer: 'https://y.qq.com/', 'User-Agent': 'Mozilla/5.0', Cookie: cookie }
+    const desktop = async () => {
+        const result = await fetch(url, {
+            headers,
+            ...(searchType === 2 ? { signal: AbortSignal.timeout(15000) } : {}),
+        })
+        return result.json()
+    }
+    const json = await (searchType === 2 ? desktop().catch(() => null) : desktop())
     const body = json?.req?.data?.body || {}
     if (searchType === 0 && Array.isArray(body.song?.list) && body.song.list.length > 0) {
         return body
     }
     if (searchType === 3 && Array.isArray(body.songlist?.list) && body.songlist.list.length > 0) {
+        return body
+    }
+    if (searchType === 2 && Array.isArray(body.album?.list) && body.album.list.length > 0) {
         return body
     }
 
@@ -65,7 +69,7 @@ export const fetchQQSearch = async (query, searchType, cookie = '') => {
             format: 'json',
         }, 'https://c.y.qq.com/soso/fcgi-bin/client_music_search_songlist')
         const legacy = await (await fetch(legacyUrl, {
-            headers: { Referer: 'https://y.qq.com/', 'User-Agent': 'Mozilla/5.0', Cookie: cookie },
+            headers,
         })).json()
         return { songlist: { list: legacy?.data?.list || [] } }
     }
@@ -75,10 +79,20 @@ export const fetchQQSearch = async (query, searchType, cookie = '') => {
         n: 30,
         w: query,
         format: 'json',
+        ...(searchType === 2 ? { t: 8 } : {}),
     }, 'https://c.y.qq.com/soso/fcgi-bin/client_search_cp')
-    const legacy = await (await fetch(legacyUrl, {
-        headers: { Referer: 'https://y.qq.com/', 'User-Agent': 'Mozilla/5.0', Cookie: cookie },
-    })).json()
+    const legacyResponse = await fetch(legacyUrl, {
+        headers,
+        ...(searchType === 2 ? { signal: AbortSignal.timeout(15000) } : {}),
+    })
+    if (searchType === 2) {
+        if (!legacyResponse.ok) throw new Error(`QQ 音乐接口返回 ${legacyResponse.status}`)
+        const raw = (await legacyResponse.text()).trim()
+        const legacy = raw ? JSON.parse(raw) : null
+        const list = legacy?.data?.album?.list
+        return { album: { list: Array.isArray(list) ? list : [] } }
+    }
+    const legacy = await legacyResponse.json()
     const songs = (legacy?.data?.song?.list || []).map((song) => ({
         name: song.songname,
         singer: song.singer || [],

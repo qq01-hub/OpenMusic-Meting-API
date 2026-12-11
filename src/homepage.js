@@ -495,9 +495,11 @@ footer {
         <tbody>
           <tr><td><span class="k">song</span></td><td>歌曲 ID</td><td><span class="y">✓</span></td><td><span class="y">✓</span></td><td><span class="y">✓</span></td><td><span class="y">✓</span></td></tr>
           <tr><td><span class="k">playlist</span></td><td>歌单 ID</td><td><span class="y">✓</span></td><td><span class="y">✓</span></td><td><span class="y">✓</span></td><td><span class="y">✓</span></td></tr>
+          <tr><td><span class="k">album</span></td><td>专辑 ID（QQ 支持 MID）</td><td><span class="y">✓</span></td><td><span class="y">✓</span></td><td><span class="y">✓</span></td><td><span class="y">✓</span></td></tr>
           <tr><td><span class="k">artist</span></td><td>歌手 ID</td><td><span class="y">✓</span></td><td class="n">—</td><td class="n">—</td><td class="n">—</td></tr>
           <tr><td><span class="k">search</span></td><td>歌曲关键词（歌名 / 歌手 / 专辑）</td><td><span class="y">✓</span></td><td><span class="y">✓</span></td><td><span class="y">✓</span></td><td><span class="y">✓</span></td></tr>
           <tr><td><span class="k">search_playlist</span></td><td>歌单关键词（歌单名 / 创建者）</td><td><span class="y">✓</span></td><td><span class="y">✓</span></td><td class="n">—</td><td><span class="y">✓</span></td></tr>
+          <tr><td><span class="k">search_album</span></td><td>专辑关键词</td><td><span class="y">✓</span></td><td><span class="y">✓</span></td><td><span class="y">✓</span></td><td><span class="y">✓</span></td></tr>
           <tr><td><span class="k">search_dj</span></td><td>电台关键词（节目 / 主播）</td><td><span class="y">✓</span></td><td class="n">—</td><td class="n">—</td><td class="n">—</td></tr>
           <tr><td><span class="k">dj</span> / <span class="k">dj_detail</span> / <span class="k">djprogram</span> / <span class="k">dj_hot</span></td><td>电台相关</td><td><span class="y">✓</span></td><td class="n">—</td><td class="n">—</td><td class="n">—</td></tr>
           <tr><td><span class="k">fm</span></td><td>见说明</td><td><span class="y">✓</span></td><td><span class="y">✓</span></td><td><span class="y">✓</span></td><td><span class="y">✓</span></td></tr>
@@ -584,6 +586,12 @@ ${baseUrl}api?server=tencent&type=search_playlist&id=流行
 
 # 酷狗音乐 · 按歌单名 / 创建者关键词搜索歌单
 ${baseUrl}api?server=kugou&type=search_playlist&id=流行
+
+# 搜索专辑（server 支持 netease、tencent、qishui、kugou）
+${baseUrl}api?server=netease&type=search_album&id=范特西
+
+# 获取专辑曲目（使用专辑搜索结果中的 id，或直接请求其中的 url）
+${baseUrl}api?server=netease&type=album&id=专辑ID
 
 # 网易云 · 按节目 / 主播关键词搜索电台
 ${baseUrl}api?server=netease&type=search_dj&id=代码时间

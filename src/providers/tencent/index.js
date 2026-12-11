@@ -3,10 +3,11 @@ import { get_song_url, get_song_info, get_pic } from "./song.js";
 import { get_lyric } from "./lyric.js"
 import { get_search_songs } from "./search.js"
 import { get_search_playlists } from "./search_playlist.js"
+import { get_album, get_search_albums } from "./album.js"
 import { get_personal_fm } from "./personal_fm.js"
 import { get_user_profile, get_user_playlists, set_user_favorite } from "./user.js"
 
-const support_type = ['url', 'pic', 'lrc', 'song', 'playlist', 'search', 'search_playlist', 'fm', 'user_profile', 'user_playlist']
+const support_type = ['url', 'pic', 'lrc', 'song', 'playlist', 'album', 'search', 'search_playlist', 'search_album', 'fm', 'user_profile', 'user_playlist']
 
 const handle = async (type, id, cookie = '', options = {}) => {
     let result;
@@ -26,11 +27,17 @@ const handle = async (type, id, cookie = '', options = {}) => {
         case 'playlist':
             result = await get_playlist(id, cookie)
             break
+        case 'album':
+            result = await get_album(id, cookie)
+            break
         case 'search':
             result = await get_search_songs(id, cookie)
             break
         case 'search_playlist':
             result = await get_search_playlists(id, cookie)
+            break
+        case 'search_album':
+            result = await get_search_albums(id, cookie)
             break
         case 'fm':
             result = await get_personal_fm(id, cookie)

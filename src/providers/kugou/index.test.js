@@ -10,7 +10,7 @@ describe('kugou provider contract', () => {
     kugou.register(registry)
     expect(registry.name).toBe('kugou')
     expect(registry.value.support_type).toEqual(expect.arrayContaining([
-      'url', 'pic', 'lrc', 'song', 'playlist', 'search', 'search_playlist', 'fm',
+      'url', 'pic', 'lrc', 'song', 'playlist', 'album', 'search', 'search_playlist', 'search_album', 'fm',
     ]))
   })
 

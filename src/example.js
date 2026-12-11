@@ -5,6 +5,8 @@ export default {
         "artist": { "show": true, "value": "12441107" },
         "search": { "show": true, "value": "KN33S0XXX" },
         "search_playlist": { "show": false, "value": "流行" },
+        "search_album": { "show": false, "value": "范特西" },
+        "album": { "show": false, "value": "专辑ID" },
         "fm": { "show": true, "value": "DEFAULT" },
         "dj": { "show": true, "value": "336355127" },
         "dj_detail": { "show": false, "value": "336355127" },
@@ -19,8 +21,18 @@ export default {
         "song": { "show": true, "value": "0010BrWk2SucQr" },
         "search": { "show": true, "value": "风筝误" },
         "search_playlist": { "show": false, "value": "流行" },
+        "search_album": { "show": false, "value": "范特西" },
+        "album": { "show": false, "value": "专辑ID或MID" },
         "lrc": { "show": false, "value": "0010BrWk2SucQr" },
         "pic": { "show": false, "value": "0010BrWk2SucQr" },
         "url": { "show": false, "value": "0010BrWk2SucQr" },
-    }
+    },
+    "qishui": {
+        "search_album": { "show": false, "value": "范特西" },
+        "album": { "show": false, "value": "专辑ID" },
+    },
+    "kugou": {
+        "search_album": { "show": false, "value": "范特西" },
+        "album": { "show": false, "value": "专辑ID" },
+    },
 }
