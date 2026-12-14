@@ -290,7 +290,7 @@ export default async (ctx) => {
             ctx.status(status)
             return ctx.json(failure)
         } else {
-            if ((!requiresSvip && !fmUrl && !(server === 'tencent' && type === 'url')) || !storedCookie) throw error
+            if ((!requiresSvip && !fmUrl && !(server === 'tencent' && type === 'url') && !(server === 'netease' && type === 'url' && error?.code === 'NETEASE_RISK_CONTROL')) || !storedCookie) throw error
         }
         }
     }
@@ -409,7 +409,7 @@ export default async (ctx) => {
         }
         if (!url) {
             await flushPendingApiLogs()
-            if (!hadUrlResponse && urlFailure && !failoverAttempted) {
+            if (!hadUrlResponse && urlFailure && (!failoverAttempted || urlFailure.code === 'UPSTREAM_RISK_CONTROL')) {
                 const { status, ...failure } = urlFailure
                 ctx.status(status)
                 return ctx.json(failure)

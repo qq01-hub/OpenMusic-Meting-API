@@ -14,6 +14,9 @@ export const musicFailure = (error, platform) => {
     if (isMusicAccountInvalid(error, platform)) {
         return { status: 422, success: false, code: 'MUSIC_ACCOUNT_INVALID', error: '账号已无法使用，请重新登录' }
     }
+    if (error?.code === 'NETEASE_RISK_CONTROL') {
+        return { status: 503, success: false, code: 'UPSTREAM_RISK_CONTROL', error: '网易云接口临时限流，请稍后重试' }
+    }
     const timeout = ['TimeoutError', 'AbortError'].includes(error?.name)
         || ['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT'].includes(error?.code)
         || /timeout|超时/iu.test(String(error?.message || ''))

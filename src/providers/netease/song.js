@@ -109,6 +109,13 @@ const fetchUrlByLevel = async (id, cookie, level, encodeType) => {
         },
     )
 
+    if (Number(res?.code) === -460) {
+        throw Object.assign(new Error('网易云接口触发临时风控 (-460)'), {
+            code: 'NETEASE_RISK_CONTROL',
+            neteaseCode: -460,
+        })
+    }
+
     const item = res.data?.[0]
     const url = item?.url?.replace('http://', 'https://') || ''
     if (!url) return null
@@ -136,6 +143,8 @@ export const get_song_url = async (id, cookie = '', options = {}) => {
     const levels = buildFallbackLevels(requested.level)
     // 已试过的真实档位，避免 jymaster→返回 lossless 后再重复请求 lossless
     const seenActual = new Set()
+    let sawNormalResponse = false
+    let riskControlError = null
 
     for (const tryLevel of levels) {
         if (seenActual.has(tryLevel)) continue
@@ -143,6 +152,7 @@ export const get_song_url = async (id, cookie = '', options = {}) => {
             const encode = QUALITY_MAP[tryLevel]?.encodeType
                 || (tryLevel === 'standard' || tryLevel === 'higher' || tryLevel === 'exhigh' ? 'mp3' : 'flac')
             const result = await fetchUrlByLevel(id, cookie, tryLevel, encode)
+            sawNormalResponse = true
             if (!result?.url) continue
 
             const actualLevel = result.level
@@ -171,8 +181,15 @@ export const get_song_url = async (id, cookie = '', options = {}) => {
                 result.duration,
             )
         } catch (e) {
+            if (e?.code === 'NETEASE_RISK_CONTROL') {
+                riskControlError = e
+            }
             console.error(`[netease] fetch url level=${tryLevel} failed:`, e?.message || e)
         }
+    }
+
+    if (!sawNormalResponse && riskControlError) {
+        throw riskControlError
     }
 
     return null

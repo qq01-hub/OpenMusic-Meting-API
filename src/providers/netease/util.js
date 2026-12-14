@@ -4,7 +4,7 @@ import { customAlphabet } from 'nanoid/non-secure'
 
 const nanoid = customAlphabet('1234567890abcdef', 32)
 
-const chooseUserAgent = (ua = false) => {
+export const chooseUserAgent = (ua = false) => {
     const userAgentList = {
         mobile: [
             'Mozilla/5.0 (iPhone; CPU iPhone OS 13_5_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.1.1 Mobile/15E148 Safari/604.1',
@@ -17,19 +17,22 @@ const chooseUserAgent = (ua = false) => {
             'Mozilla/5.0 (Linux; U; Android 8.1.0; zh-cn; BKK-AL10 Build/HONORBKK-AL10) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/66.0.3359.126 MQQBrowser/10.6 Mobile Safari/537.36',
         ],
         pc: [
-            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:80.0) Gecko/20100101 Firefox/80.0',
-            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/86.0.4240.30 Safari/537.36',
-            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_6) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.1.3 Safari/605.1.15',
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:80.0) Gecko/20100101 Firefox/80.0',
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/86.0.4240.30 Safari/537.36',
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/42.0.2311.135 Safari/537.36 Edge/13.10586',
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:128.0) Gecko/20100101 Firefox/128.0',
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15',
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0',
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0',
         ],
     }
-    let realUserAgentList =
-        userAgentList[ua] || userAgentList.mobile.concat(userAgentList.pc)
-    return ['mobile', 'pc', false].indexOf(ua) > -1
-        ? realUserAgentList[Math.floor(Math.random() * realUserAgentList.length)]
-        : ua
+    if (ua === 'mobile') {
+        return userAgentList.mobile[Math.floor(Math.random() * userAgentList.mobile.length)]
+    }
+    if (!ua || ua === 'pc') {
+        // 默认使用桌面 PC UA，避免与 os=pc Cookie 冲突触发网易云 -460 风控拦截
+        return userAgentList.pc[Math.floor(Math.random() * userAgentList.pc.length)]
+    }
+    return ua
 }
 
 const cnip = () => {
@@ -55,122 +58,124 @@ const parseCookieString = (cookieString) => {
     return cookies
 }
 
-export const request = async (method, url, data = {}, options) => {
+export const request = async (method, url, data = {}, options = {}) => {
+    const rawUrl = url
+    const rawData = data && typeof data === 'object' ? { ...data } : {}
 
-    let headers = { 'User-Agent': chooseUserAgent(options.ua) }
-    if (method.toUpperCase() === 'POST')
-        headers['Content-Type'] = 'application/x-www-form-urlencoded'
-    if (url.includes('music.163.com'))
-        headers['Referer'] = 'https://music.163.com'
-
-    let ip = cnip() || ''
-    if (ip) {
-        headers['X-Real-IP'] = ip
-        headers['X-Forwarded-For'] = ip
-    }
-    
-    if (typeof options.cookie === "undefined")
-        options.cookie = {}
-
-    if (typeof options.cookie === 'string') {
-        options.cookie = parseCookieString(options.cookie)
+    let normalizedCookie = options.cookie
+    if (typeof normalizedCookie === 'undefined') {
+        normalizedCookie = {}
+    } else if (typeof normalizedCookie === 'string') {
+        normalizedCookie = parseCookieString(normalizedCookie)
     }
 
-    if (typeof options.cookie === 'object') {
-        options.cookie = {
-            ...options.cookie,
+    let baseCookieHeader = '__remember_me=true; NMTID=xxx'
+    let cookieObject = null
+    if (normalizedCookie && typeof normalizedCookie === 'object') {
+        cookieObject = {
+            ...normalizedCookie,
             __remember_me: true,
             _ntes_nuid: nanoid(),
         }
-        if (!options.cookie.MUSIC_U) {
-            if (!options.cookie.MUSIC_A) {
-                options.cookie.MUSIC_A = net_ease_anonymous_token
-            }
+        if (!cookieObject.MUSIC_U && !cookieObject.MUSIC_A) {
+            cookieObject.MUSIC_A = net_ease_anonymous_token
         }
-        headers['Cookie'] = Object.keys(options.cookie)
+        baseCookieHeader = Object.keys(cookieObject)
             .map(
                 (key) =>
                     encodeURIComponent(key) +
                     '=' +
-                    encodeURIComponent(options.cookie[key]),
+                    encodeURIComponent(cookieObject[key]),
             )
             .join('; ')
-    } else if (options.cookie) {
-        headers['Cookie'] = options.cookie
-    } else {
-        headers['Cookie'] = '__remember_me=true; NMTID=xxx'
+    } else if (normalizedCookie) {
+        baseCookieHeader = normalizedCookie
     }
 
-    if (options.crypto === 'weapi') {
-        let csrfToken = (headers['Cookie'] || '').match(/_csrf=([^(;|$)]+)/)
-        data.csrf_token = csrfToken ? csrfToken[1] : ''
-        data = encrypt.weapi(data)
-        url = url.replace(/\w*api/, 'weapi')
-    } else if (options.crypto === 'linuxapi') {
-        data = encrypt.linuxapi({
-            method: method,
-            url: url.replace(/\w*api/, 'api'),
-            params: data,
-        })
-        headers['User-Agent'] =
-            'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.90 Safari/537.36'
-        url = 'https://music.163.com/api/linux/forward'
-    } else if (options.crypto === 'eapi') {
-        const cookie = options.cookie || {}
-        const csrfToken = cookie['__csrf'] || ''
-        const header = {
-            osver: cookie.osver,
-            deviceId: cookie.deviceId,
-            appver: cookie.appver || '8.7.01',
-            versioncode: cookie.versioncode || '140',
-            mobilename: cookie.mobilename,
-            buildver: cookie.buildver || Date.now().toString().substr(0, 10),
-            resolution: cookie.resolution || '1920x1080',
-            __csrf: csrfToken,
-            os: cookie.os || 'android',
-            channel: cookie.channel,
-            requestId: `${Date.now()}_${Math.floor(Math.random() * 1000)
-                .toString()
-                .padStart(4, '0')
-                } `,
+    const buildAttempt = () => {
+        const headers = { 'User-Agent': chooseUserAgent(options.ua) }
+        if (method.toUpperCase() === 'POST') {
+            headers['Content-Type'] = 'application/x-www-form-urlencoded'
         }
-        // 合并所有 Cookie 字段，确保 VIP 信息完整传递
-        const combinedCookie = {
-            ...cookie,
-            ...header
+        if (rawUrl.includes('music.163.com')) {
+            headers['Referer'] = 'https://music.163.com'
         }
-        if (combinedCookie.MUSIC_U) header['MUSIC_U'] = combinedCookie.MUSIC_U
-        if (combinedCookie.MUSIC_A) header['MUSIC_A'] = combinedCookie.MUSIC_A
-        headers['Cookie'] = Object.keys(combinedCookie)
-            .map(
-                (key) =>
-                    encodeURIComponent(key) + '=' + encodeURIComponent(combinedCookie[key]),
-            )
-            .join('; ')
-        data.header = header
-        data = encrypt.eapi(options.url, data)
-        url = url.replace(/\w*api/, 'eapi')
-    }
 
-    let settings = {
-        method,
-        headers,
-        body: new URLSearchParams(data).toString(),
-        ...(options.signal ? { signal: options.signal, redirect: 'error' } : { signal: AbortSignal.timeout(15000) })
-    }
-
-
-    if (options.crypto === 'eapi') {
-        settings = {
-            ...settings,
-            responseType: 'arraybuffer',
+        const ip = cnip() || ''
+        if (ip) {
+            headers['X-Real-IP'] = ip
+            headers['X-Forwarded-For'] = ip
         }
-    }
+        headers['Cookie'] = baseCookieHeader
 
+        let targetUrl = rawUrl
+        let payloadData = { ...rawData }
+
+        if (options.crypto === 'weapi') {
+            const csrfToken = (headers['Cookie'] || '').match(/_csrf=([^(;|$)]+)/)
+            payloadData.csrf_token = csrfToken ? csrfToken[1] : ''
+            payloadData = encrypt.weapi(payloadData)
+            targetUrl = targetUrl.replace(/\w*api/, 'weapi')
+        } else if (options.crypto === 'linuxapi') {
+            payloadData = encrypt.linuxapi({
+                method: method,
+                url: targetUrl.replace(/\w*api/, 'api'),
+                params: payloadData,
+            })
+            headers['User-Agent'] =
+                'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.90 Safari/537.36'
+            targetUrl = 'https://music.163.com/api/linux/forward'
+        } else if (options.crypto === 'eapi') {
+            const cookie = cookieObject || {}
+            const csrfToken = cookie['__csrf'] || ''
+            const header = {
+                osver: cookie.osver,
+                deviceId: cookie.deviceId,
+                appver: cookie.appver || '8.7.01',
+                versioncode: cookie.versioncode || '140',
+                mobilename: cookie.mobilename,
+                buildver: cookie.buildver || Date.now().toString().substr(0, 10),
+                resolution: cookie.resolution || '1920x1080',
+                __csrf: csrfToken,
+                os: cookie.os || 'android',
+                channel: cookie.channel,
+                requestId: `${Date.now()}_${Math.floor(Math.random() * 1000)
+                    .toString()
+                    .padStart(4, '0')}`,
+            }
+            // 合并所有 Cookie 字段，确保 VIP 信息完整传递
+            const combinedCookie = {
+                ...cookie,
+                ...header,
+            }
+            if (combinedCookie.MUSIC_U) header['MUSIC_U'] = combinedCookie.MUSIC_U
+            if (combinedCookie.MUSIC_A) header['MUSIC_A'] = combinedCookie.MUSIC_A
+            headers['Cookie'] = Object.keys(combinedCookie)
+                .map(
+                    (key) =>
+                        encodeURIComponent(key) + '=' + encodeURIComponent(combinedCookie[key]),
+                )
+                .join('; ')
+            payloadData.header = header
+            payloadData = encrypt.eapi(options.url, payloadData)
+            targetUrl = targetUrl.replace(/\w*api/, 'eapi')
+        }
+
+        const settings = {
+            method,
+            headers,
+            body: new URLSearchParams(payloadData).toString(),
+            ...(options.signal ? { signal: options.signal, redirect: 'error' } : { signal: AbortSignal.timeout(15000) }),
+            ...(options.crypto === 'eapi' ? { responseType: 'arraybuffer' } : {}),
+        }
+
+        return { targetUrl, settings }
+    }
 
     let res, count = 0
     do {
-        res = await fetch(url, settings)
+        const { targetUrl, settings } = buildAttempt()
+        res = await fetch(targetUrl, settings)
         if (options.maxResponseBytes) {
             if (!res.ok) throw new Error(`lyric upstream ${res.status}`)
             const reader = res.body.getReader()
@@ -204,12 +209,11 @@ export const request = async (method, url, data = {}, options) => {
             break
         }
         if (res.code == -460) {
-            await new Promise(resolve => setTimeout(resolve, 100))
+            await new Promise(resolve => setTimeout(resolve, 100 * count))
         }
     } while (res.code == -460)
 
-    return res;
-
+    return res
 }
 
 export const map_song_list = (song_list) => {
