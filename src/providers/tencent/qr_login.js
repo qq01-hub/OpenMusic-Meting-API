@@ -26,6 +26,85 @@ const randomHex = (length) => crypto.randomBytes(Math.ceil(length / 2)).toString
 const randomDigits = (length) => Array.from({ length }, () => crypto.randomInt(0, 10)).join('')
 const md5 = (...values) => crypto.createHash('md5').update(values.join('')).digest('hex')
 
+const MAX_SAFE_MUSIC_ID = BigInt(Number.MAX_SAFE_INTEGER)
+
+const SUPPORTS_JSON_REVIVER_SOURCE = (() => {
+    try {
+        let supported = false
+        JSON.parse('1', (_key, value, context) => {
+            supported = context?.source === '1'
+            return value
+        })
+        return supported
+    } catch {
+        return false
+    }
+})()
+
+/**
+ * 原样写入 JSON 请求体的无符号十进制整数字面量。
+ * 微信登录 QQ 音乐的 musicid 为 19 位，超过 JS 安全整数上限：
+ * Number() 会精度丢失导致上游返回 50006，改传字符串则会被上游拒为 10006。
+ */
+export class ExactInteger {
+    constructor(digits) {
+        const normalized = String(digits ?? '').trim().replace(/^0+(?=\d)/, '')
+        if (!/^\d{1,40}$/.test(normalized)) {
+            throw new Error('ExactInteger 需要十进制非负整数')
+        }
+        this.digits = normalized
+    }
+}
+
+export const toMusicIdWireValue = (raw) => {
+    const digits = String(raw ?? '').replace(/\D/g, '').replace(/^0+(?=\d)/, '')
+    if (!digits || digits === '0') return 0
+    if (digits.length <= 15 || BigInt(digits) <= MAX_SAFE_MUSIC_ID) {
+        return Number(digits)
+    }
+    return new ExactInteger(digits)
+}
+
+const hasExactInteger = (value) => {
+    if (value instanceof ExactInteger) return true
+    if (!value || typeof value !== 'object') return false
+    if (Array.isArray(value)) return value.some(hasExactInteger)
+    return Object.values(value).some(hasExactInteger)
+}
+
+export const serializeJsonWithExactIntegers = (value) => {
+    if (!hasExactInteger(value)) return JSON.stringify(value)
+    const token = `EXACT_INT_${crypto.randomBytes(8).toString('hex')}`
+    const marker = `\u0000${token}:`
+    const raw = JSON.stringify(value, (_key, entry) =>
+        entry instanceof ExactInteger ? `${marker}${entry.digits}` : entry,
+    )
+    return raw.replace(new RegExp(`"\\\\u0000${token}:(\\d+)"`, 'g'), '$1')
+}
+
+export const parseJsonPreservingLargeInts = (rawText) => {
+    const text = String(rawText ?? '')
+    if (SUPPORTS_JSON_REVIVER_SOURCE) {
+        return JSON.parse(text, (_key, value, context) => {
+            if (
+                typeof value === 'number'
+                && !Number.isSafeInteger(value)
+                && typeof context?.source === 'string'
+                && /^-?\d+$/.test(context.source)
+            ) {
+                return context.source
+            }
+            return value
+        })
+    }
+    // 兼容不支持 reviver context.source 的 Node 版本，兜底保护常见账号标识整数字段
+    const patched = text.replace(
+        /("(?:musicid|uin|qqmusic_uin|wxuin|value)"\s*:\s*)(-?\d{16,40})(?=\s*[,}\]])/g,
+        '$1"$2"',
+    )
+    return JSON.parse(patched)
+}
+
 const createDevice = () => {
     const build = crypto.randomInt(1_000_000, 10_000_000)
     const guid = crypto.randomUUID().replaceAll('-', '')
@@ -242,7 +321,7 @@ const buildAndroidComm = async (overrides = {}, persistedDevice = null) => {
 export const postLoginServer = async ({ method, param, comm: commOverrides = {}, allowErrorCodes = false, deviceCookie = '' }) => {
     const persistedDevice = decodeLoginDevice(deviceCookie)
     const comm = await buildAndroidComm(commOverrides, persistedDevice)
-    const body = JSON.stringify({
+    const body = serializeJsonWithExactIntegers({
         comm,
         req_0: {
             module: 'music.login.LoginServer',
@@ -261,7 +340,9 @@ export const postLoginServer = async ({ method, param, comm: commOverrides = {},
     if (!response.ok) {
         throw new Error(`QQ 音乐登录接口请求失败 (${response.status})`)
     }
-    const result = await response.json()
+    const result = typeof response.text === 'function'
+        ? parseJsonPreservingLargeInts(await response.text())
+        : await response.json()
     const payload = result?.req_0
     const code = Number(payload?.code ?? result?.code ?? 0)
     const data = payload?.data || {}
@@ -322,10 +403,15 @@ const formatLoginError = (code, data = {}) => {
         1000: '登录鉴权参数无效或已过期，请重新扫码',
         104401: '登录鉴权参数无效或已过期，请重新扫码',
         104400: '登录鉴权参数无效或已过期，请重新扫码',
+        20261: 'QQ 音乐登录参数错误，请重新扫码',
+        20271: 'QQ 音乐验证码错误，请重试',
+        20272: 'QQ 音乐账号绑定异常，请在官方 App 检查后重试',
+        20274: 'QQ 音乐账号绑定缺失，请在官方 App 检查后重试',
         20279: 'QQ 音乐登录设备数量超限，请在官方客户端移除旧设备后重试',
         20277: 'QQ 音乐账号受限，暂时无法登录',
         20278: 'QQ 音乐账号受限，暂时无法登录',
         20450: 'QQ 音乐账号已被封禁',
+        50006: 'QQ 音乐登录校验被拒，请确认使用 QQ 音乐 App 扫码后重试',
         104604: 'QQ 音乐登录操作过于频繁，请稍后重试',
     }
     return messages[code] || data?.errMsg || data?.errmsg || 'QQ 音乐登录失败'
@@ -420,20 +506,34 @@ const cookieValue = (cookie, name) => {
     return typeof value === 'string' ? value : value?.value || ''
 }
 
-const buildCookie = (data) => {
-    const musicId = data.musicid || data.str_musicid || ''
+export const buildCookie = (data, fallback = {}) => {
+    const rawMusicId = data.str_musicid
+        || (data.musicid !== undefined && data.musicid !== null && data.musicid !== '' ? String(data.musicid) : '')
+    const musicId = String(rawMusicId).trim()
     const musicKey = data.musickey || ''
     if (!musicId || !musicKey) {
         throw new Error('登录成功但未拿到 qqmusic_key')
     }
-    const uin = String(musicId).startsWith('o') ? String(musicId) : `o${musicId}`
+    const numericMusicId = musicId.replace(/^o/i, '').replace(/\D/g, '')
+    const uin = musicId.startsWith('o') ? musicId : `o${musicId}`
+    const positiveInt = (value) => {
+        const parsed = Number(value || 0)
+        return Number.isInteger(parsed) && parsed > 0 ? parsed : 0
+    }
+    const resolvedLoginType = positiveInt(data.loginType)
+        || positiveInt(fallback?.tmeLoginType)
+        || (String(musicKey).startsWith('W_X') ? 1 : 0)
+        || positiveInt(fallback?.loginType)
+        || 6
     const values = {
-        login_type: String(data.loginType || 6),
+        login_type: String(resolvedLoginType),
         tmeLoginMethod: '3',
-        tmeLoginType: String(data.loginType || 6),
+        tmeLoginType: String(resolvedLoginType),
         uin,
         wxuin: uin,
+        str_musicid: numericMusicId || '',
         euin: data.encryptUin || '',
+        unionid: data.unionid || '',
         qqmusic_key: musicKey,
         qm_keyst: musicKey,
         p_lskey: musicKey,
@@ -489,8 +589,9 @@ const confirmMobileLogin = async (qrcodeId, payload) => {
     if (messageQrId && messageQrId !== qrcodeId) {
         throw new Error('QQ 音乐二维码会话不匹配，请重新扫码')
     }
+    const rawMusicIdDigits = String(musicId).replace(/\D/g, '')
     const loginParams = {
-        musicid: Number(String(musicId).replace(/\D/g, '')),
+        musicid: toMusicIdWireValue(musicId),
         qrCodeID: qrcodeId,
         token,
     }
@@ -499,12 +600,21 @@ const confirmMobileLogin = async (qrcodeId, payload) => {
         data = await callLoginApi('Login', loginParams, { tmeLoginType: 6 })
     } catch (error) {
         const code = Number(error?.code || 0)
+        console.warn('[QQ QR] 换取登录凭据失败', JSON.stringify({
+            qrcodeId: shortQrId(qrcodeId),
+            code,
+            musicIdLen: rawMusicIdDigits.length,
+            errMsg: String(error?.data?.errMsg || error?.data?.errmsg || ''),
+        }))
         const mapped = new Error(`${formatLoginError(code, error?.data)}（错误码 ${code || '未知'}）`)
         mapped.code = code
         mapped.cause = error
         throw mapped
     }
-    return buildCookie(data)
+    return buildCookie(data, {
+        tmeLoginType: cookieValue(cookies, 'tmeLoginType'),
+        loginType: cookieValue(cookies, 'login_type'),
+    })
 }
 
 const buildMqttRedirectPath = (currentPath, serverReference) => {
@@ -573,7 +683,7 @@ const attachMobileStatus = (qrcodeId, session, mqttPath = '/ws/handshake') => {
     client.on('message', (_topic, message, packet) => {
         let payload = {}
         try {
-            payload = JSON.parse(message.toString('utf8'))
+            payload = parseJsonPreservingLargeInts(message.toString('utf8'))
         } catch {
             payload = {}
         }

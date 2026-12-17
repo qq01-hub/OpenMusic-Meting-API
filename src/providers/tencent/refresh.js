@@ -8,7 +8,7 @@
  * 旧接口 QQConnectLogin.LoginServer/QQLogin 仅传 musickey 或 refresh_token，
  * 容易 104400 / 刷新失败。
  */
-import { postLoginServer } from './qr_login.js'
+import { postLoginServer, toMusicIdWireValue } from './qr_login.js'
 
 const parseCookieString = (cookieString) => {
     if (!cookieString) return {}
@@ -24,9 +24,9 @@ const parseCookieString = (cookieString) => {
 }
 
 const normalizeMusicId = (uin) => {
-    if (!uin) return 0
-    const digits = String(uin).replace(/\D/g, '')
-    return parseInt(digits, 10) || 0
+    if (!uin) return ''
+    const digits = String(uin).replace(/\D/g, '').replace(/^0+(?=\d)/, '')
+    return digits && digits !== '0' ? digits : ''
 }
 
 const resolveUin = (cookie) => cookie.uin || cookie.wxuin || cookie.qqmusic_uin || ''
@@ -46,7 +46,7 @@ const inferLoginType = (cookie, musickey = '') => {
     return 2
 }
 
-const buildRefreshParam = (cookie, musicid) => {
+const buildRefreshParam = (cookie, musicIdDigits) => {
     const musickey = cookie.qqmusic_key || cookie.qm_keyst || ''
     const refreshKey = cookie.refresh_key || ''
     const refreshToken = cookie.psrf_qqrefresh_token || cookie.refresh_token || ''
@@ -54,7 +54,8 @@ const buildRefreshParam = (cookie, musicid) => {
     const openid = cookie.psrf_qqopenid || cookie.openid || ''
     const unionid = cookie.unionid || ''
     const expiredAt = Number(cookie.psrf_access_token_expiresAt || cookie.expired_at || 0) || 0
-    const strMusicId = cookie.str_musicid || String(musicid)
+    const strMusicId = cookie.str_musicid || musicIdDigits
+    const musicid = toMusicIdWireValue(musicIdDigits)
     const loginType = inferLoginType(cookie, musickey)
 
     // 与 QQMusicApi refresh_credential 三分支一致
@@ -107,12 +108,17 @@ const buildRefreshParam = (cookie, musicid) => {
 }
 
 export const buildRefreshResult = (loginData, fallbackUin, deviceCookie = '') => {
-    const musicIdRaw = loginData.str_musicid || loginData.musicid || normalizeMusicId(fallbackUin) || fallbackUin
-    const musicId = String(musicIdRaw).replace(/^o/, '')
+    const fallbackDigits = normalizeMusicId(fallbackUin)
+    const musicIdRaw = loginData.str_musicid
+        || (loginData.musicid !== undefined && loginData.musicid !== null && loginData.musicid !== '' ? String(loginData.musicid) : '')
+        || fallbackDigits
+        || fallbackUin
+    const musicId = String(musicIdRaw).replace(/^o/i, '').trim()
     const uin = musicId ? `o${musicId}` : String(fallbackUin || '')
     const updates = {
         uin,
         wxuin: uin,
+        str_musicid: /^\d+$/.test(musicId) ? musicId : '',
         qqmusic_key: loginData.musickey,
         qm_keyst: loginData.musickey,
         p_lskey: loginData.musickey,
@@ -150,10 +156,10 @@ export const buildRefreshResult = (loginData, fallbackUin, deviceCookie = '') =>
 
 const callRefreshLogin = async (cookie) => {
     const uin = resolveUin(cookie)
-    const musicid = normalizeMusicId(uin)
+    const musicIdDigits = normalizeMusicId(uin)
     const musickey = cookie.qqmusic_key || cookie.qm_keyst || ''
 
-    if (!musicid) {
+    if (!musicIdDigits) {
         return { success: false, error: 'uin 无效，无法解析 musicid' }
     }
     if (!musickey) {
@@ -169,7 +175,8 @@ const callRefreshLogin = async (cookie) => {
         }
     }
 
-    const { loginType, param } = buildRefreshParam(cookie, musicid)
+    const { loginType, param } = buildRefreshParam(cookie, musicIdDigits)
+    const musicIdWire = toMusicIdWireValue(musicIdDigits)
 
     // 与扫码登录同一套 Android CGI（含 QIMEI），comm.tmeLoginType 对齐 QQMusicApi
     const { code, data: loginData } = await postLoginServer({
@@ -177,9 +184,9 @@ const callRefreshLogin = async (cookie) => {
         param,
         comm: {
             tmeLoginType: loginType,
-            qq: String(musicid),
+            qq: musicIdDigits,
             authst: musickey,
-            uin: musicid,
+            uin: musicIdWire,
         },
         allowErrorCodes: true,
         deviceCookie: cookie.psrf_qqdevice || '',
