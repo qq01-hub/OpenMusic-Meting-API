@@ -138,6 +138,18 @@ const fetchUrlByLevel = async (id, cookie, level, encodeType) => {
     }
 }
 
+const isNeteaseNetworkOrTimeoutError = (err) => {
+    if (!err) return false
+    const name = String(err.name || '')
+    const code = String(err.code || err.cause?.code || '')
+    const msg = String(err.message || '')
+    if (name === 'AbortError' || name === 'TimeoutError') return true
+    if (['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'ENETUNREACH', 'EHOSTUNREACH', 'ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN'].includes(code)) {
+        return true
+    }
+    return /fetch failed|timed?\s*out|network/i.test(msg)
+}
+
 export const get_song_url = async (id, cookie = '', options = {}) => {
     const requested = resolveQuality(options.quality)
     const levels = buildFallbackLevels(requested.level)
@@ -145,9 +157,11 @@ export const get_song_url = async (id, cookie = '', options = {}) => {
     const seenActual = new Set()
     let sawNormalResponse = false
     let riskControlError = null
+    let jumpToStandardOnly = false
 
     for (const tryLevel of levels) {
         if (seenActual.has(tryLevel)) continue
+        if (jumpToStandardOnly && tryLevel !== 'standard') continue
         try {
             const encode = QUALITY_MAP[tryLevel]?.encodeType
                 || (tryLevel === 'standard' || tryLevel === 'higher' || tryLevel === 'exhigh' ? 'mp3' : 'flac')
@@ -183,6 +197,12 @@ export const get_song_url = async (id, cookie = '', options = {}) => {
         } catch (e) {
             if (e?.code === 'NETEASE_RISK_CONTROL') {
                 riskControlError = e
+            } else if (isNeteaseNetworkOrTimeoutError(e)) {
+                if (tryLevel === 'standard' || jumpToStandardOnly) {
+                    console.error(`[netease] fetch url level=${tryLevel} network timeout, abort chain:`, e?.message || e)
+                    break
+                }
+                jumpToStandardOnly = true
             }
             console.error(`[netease] fetch url level=${tryLevel} failed:`, e?.message || e)
         }
@@ -205,8 +225,8 @@ export const get_song_info = async (id, cookie = '') => {
         cookie: cookie || {}
     })
 
-    if (!res.songs) {
-        throw res
+    if (!Array.isArray(res?.songs)) {
+        throw new Error(res?.message || res?.msg || '网易云歌曲详情获取失败')
     }
 
     res = map_song_list(res)

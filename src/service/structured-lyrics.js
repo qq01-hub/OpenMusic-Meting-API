@@ -3,8 +3,15 @@ import { request } from '../providers/netease/util.js'
 import { qrcDecrypt } from '../vendor/folia/qrcDecrypt.js'
 
 const MAX_BYTES = 1024 * 1024
-async function jsonRequest(url, init = {}) {
-    const response = await fetch(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(5000) })
+const AMLL_COOLDOWN_MS = 60_000
+let amllCooldownUntil = 0
+
+async function jsonRequest(url, init = {}, { timeoutMs = 5000, allowNotFound = false } = {}) {
+    const response = await fetch(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(timeoutMs) })
+    if (allowNotFound && response.status === 404) {
+        await response.body?.cancel().catch(() => {})
+        return null
+    }
     if (!response.ok) throw new Error(`lyric upstream ${response.status}`)
     const reader = response.body.getReader()
     const chunks = []
@@ -114,6 +121,7 @@ export async function getStructuredLyrics(server, id, cookie, original) {
     }
     const result = normalizeStructuredLyrics(data)
     if (result.wordLyric || !['netease', 'tencent'].includes(server) || !/^[a-z0-9]{1,80}$/i.test(String(id))) return result
+    if (Date.now() < amllCooldownUntil) return result
     try {
         const key = server === 'netease' ? 'ncmMusicId' : 'qqMusicId'
         const candidates = server === 'tencent' && qqSongId && qqSongId !== String(id)
@@ -121,14 +129,20 @@ export async function getStructuredLyrics(server, id, cookie, original) {
             : [String(id)]
         for (const candidateId of candidates) {
             if (!/^[a-z0-9]{1,80}$/i.test(candidateId)) continue
-            const payload = await jsonRequest(`https://api.amll.dev/v1/lyrics/get?${new URLSearchParams({ [key]: candidateId })}`)
-            if (payload.status === 200 && payload.data?.format === 'ttml' && text(payload.data.lyrics)) {
+            const payload = await jsonRequest(
+                `https://api.amll.dev/v1/lyrics/get?${new URLSearchParams({ [key]: candidateId })}`,
+                {},
+                { timeoutMs: 2500, allowNotFound: true },
+            )
+            if (payload?.status === 200 && payload.data?.format === 'ttml' && text(payload.data.lyrics)) {
                 result.wordLyric = payload.data.lyrics
                 result.wordFormat = 'ttml'
                 result.source = 'amll'
                 break
             }
         }
-    } catch { console.warn('[Lyrics] AMLL fallback unavailable') }
+    } catch {
+        amllCooldownUntil = Date.now() + AMLL_COOLDOWN_MS
+    }
     return result
 }

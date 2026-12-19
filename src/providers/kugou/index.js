@@ -1447,7 +1447,15 @@ const handle = async (type, id, rawCookie = '', options = {}) => {
   if (type === 'search_album') return searchAlbum(id, cookie)
   if (type === 'url') return audioUrl(id, options.quality || 'standard', cookie)
   if (type === 'lrc') return lyric(id, cookie)
-  if (type === 'pic') return (await audioUrl(id, 'standard', cookie)).pic || ''
+  if (type === 'pic') {
+    const audioPic = (await audioUrl(id, 'standard', cookie)).pic || ''
+    if (audioPic) return audioPic
+    try {
+      return (await song(id, cookie))?.[0]?.pic || ''
+    } catch {
+      return ''
+    }
+  }
   if (type === 'fm') return personalFm(cookie)
   if (type === 'user_profile') return getUserProfile(cookie)
   if (type === 'user_playlist') return getUserPlaylists(id, cookie)

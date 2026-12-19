@@ -1,8 +1,11 @@
+import dns from 'node:dns'
 import { serve } from '@hono/node-server'
 
 import app from './app.js'
 import store from './src/admin/store.js'
 import config from './src/config.js'
+
+dns.setDefaultResultOrder('ipv4first')
 
 const server = serve({
     fetch: app.fetch,

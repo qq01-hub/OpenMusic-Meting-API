@@ -380,20 +380,28 @@ export const get_song_info = async (id, cookie = '') => {
 
     result = result.songinfo.data
 
+    const trackInfo = result?.track_info
+    if (!trackInfo) return []
+    const albumMid = String(trackInfo.album?.mid || '').trim()
+    const singerMid = String(trackInfo.singer?.[0]?.mid || '').trim()
+    const picUrl = albumMid
+        ? `https://y.gtimg.cn/music/photo_new/T002R300x300M000${albumMid}.jpg`
+        : (singerMid ? `https://y.gtimg.cn/music/photo_new/T001R300x300M000${singerMid}.jpg` : '')
+
     let song_info = {
-        author: result.track_info.singer.reduce((i, v) => ((i ? i + " / " : i) + v.name), ''),
-        title: result.track_info.name,
-        album: result.track_info.album?.name || '',
-        pic: `https://y.gtimg.cn/music/photo_new/T002R300x300M000${result.track_info.album.mid}.jpg`,
+        author: (trackInfo.singer || []).reduce((i, v) => ((i ? i + " / " : i) + v.name), ''),
+        title: trackInfo.name,
+        album: trackInfo.album?.name || '',
+        pic: picUrl,
         url: config.OVERSEAS ? ((await get_song_url(id))?.url || '') : id,
         lrc: id,
         songmid: id,
-        duration: Number(result.track_info.interval || 0) * 1000 || undefined,
+        duration: Number(trackInfo.interval || 0) * 1000 || undefined,
     }
     return [song_info]
 }
 
 export const get_pic = async (id, cookie = '') => {
     const info = await get_song_info(id, cookie)
-    return info[0].pic
+    return info[0]?.pic || ''
 }

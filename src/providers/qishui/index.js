@@ -841,7 +841,7 @@ const get_pc_song_url = async (id, cookie, options = {}) => {
             'User-Agent': STREAM_WEB_UA,
         },
         timeout: 12000,
-        debugRaw: true,
+        debugRaw: process.env.DEBUG_QISHUI === '1',
         debugLabel: 'track_v2',
     })
     console.log('[Qishui] track_v2 平台响应', JSON.stringify({
@@ -874,7 +874,7 @@ const get_media_player_song_url = async (id, cookie, options = {}) => {
             'User-Agent': LUNA_ANDROID_UA,
         },
         timeout: 12000,
-        debugRaw: true,
+        debugRaw: process.env.DEBUG_QISHUI === '1',
         debugLabel: 'media-player',
     })
     console.log('[Qishui] media-player 平台响应', JSON.stringify({

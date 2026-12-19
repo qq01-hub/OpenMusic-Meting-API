@@ -777,6 +777,20 @@ const attachMobileStatus = (qrcodeId, session, mqttPath = '/ws/handshake') => {
 
 /** 创建 QQ 音乐 App 扫码会话 */
 export const createTencentQrSession = async () => {
+    const now = Date.now()
+    for (const [knownId, entry] of tencentQrSessions.entries()) {
+        if (now >= Number(entry?.expiresAt || 0)) {
+            closeSessionClient(entry)
+            tencentQrSessions.delete(knownId)
+        }
+    }
+    while (tencentQrSessions.size >= 200) {
+        const oldestId = tencentQrSessions.keys().next().value
+        if (oldestId === undefined) break
+        closeSessionClient(tencentQrSessions.get(oldestId))
+        tencentQrSessions.delete(oldestId)
+    }
+
     const data = await createQrBySignedApi()
     const qrcodeId = String(data.qrcodeID || '')
     const qrimg = String(data.qrcode || '')

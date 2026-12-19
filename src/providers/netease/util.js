@@ -161,11 +161,12 @@ export const request = async (method, url, data = {}, options = {}) => {
             targetUrl = targetUrl.replace(/\w*api/, 'eapi')
         }
 
+        const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 8000
         const settings = {
             method,
             headers,
             body: new URLSearchParams(payloadData).toString(),
-            ...(options.signal ? { signal: options.signal, redirect: 'error' } : { signal: AbortSignal.timeout(15000) }),
+            ...(options.signal ? { signal: options.signal, redirect: 'error' } : { signal: AbortSignal.timeout(timeoutMs) }),
             ...(options.crypto === 'eapi' ? { responseType: 'arraybuffer' } : {}),
         }
 
@@ -175,7 +176,17 @@ export const request = async (method, url, data = {}, options = {}) => {
     let res, count = 0
     do {
         const { targetUrl, settings } = buildAttempt()
-        res = await fetch(targetUrl, settings)
+        try {
+            res = await fetch(targetUrl, settings)
+        } catch (err) {
+            if (!options.signal && count === 0 && err?.name !== 'AbortError' && err?.name !== 'TimeoutError') {
+                await new Promise(resolve => setTimeout(resolve, 150))
+                const retry = buildAttempt()
+                res = await fetch(retry.targetUrl, retry.settings)
+            } else {
+                throw err
+            }
+        }
         if (options.maxResponseBytes) {
             if (!res.ok) throw new Error(`lyric upstream ${res.status}`)
             const reader = res.body.getReader()
