@@ -12,6 +12,31 @@ export const parseCookieString = (cookieString) => {
     return cookies
 }
 
+const QQ_SEARCH_TIMEOUT_MS = 10000
+
+const readSafeQQJson = async (response) => {
+    if (!response || response.ok === false) return null
+    if (typeof response.text === 'function') {
+        const rawText = await response.text()
+        const trimmed = String(rawText || '').trim()
+        if (!trimmed) return null
+        const unwrapped = trimmed.replace(/^[a-zA-Z0-9_$]+\(([\s\S]*)\)\s*;?$/, '$1').trim()
+        try {
+            return JSON.parse(unwrapped)
+        } catch {
+            return null
+        }
+    }
+    if (typeof response.json === 'function') {
+        try {
+            return await response.json()
+        } catch {
+            return null
+        }
+    }
+    return null
+}
+
 export const fetchQQSearch = async (query, searchType, cookie = '') => {
     const cookieObj = parseCookieString(cookie)
     const uin = cookieObj.uin || '0'
@@ -42,11 +67,13 @@ export const fetchQQSearch = async (query, searchType, cookie = '') => {
     const desktop = async () => {
         const result = await fetch(url, {
             headers,
-            ...(searchType === 2 ? { signal: AbortSignal.timeout(15000) } : {}),
+            signal: AbortSignal.timeout(searchType === 2 ? 15000 : QQ_SEARCH_TIMEOUT_MS),
         })
-        return result.json()
+        if (result?.ok === false) return null
+        return readSafeQQJson(result)
     }
-    const json = await (searchType === 2 ? desktop().catch(() => null) : desktop())
+
+    const json = await desktop().catch(() => null)
     const body = json?.req?.data?.body || {}
     if (searchType === 0 && Array.isArray(body.song?.list) && body.song.list.length > 0) {
         return body
@@ -68,9 +95,11 @@ export const fetchQQSearch = async (query, searchType, cookie = '') => {
             num_per_page: 30,
             format: 'json',
         }, 'https://c.y.qq.com/soso/fcgi-bin/client_music_search_songlist')
-        const legacy = await (await fetch(legacyUrl, {
+        const legacyRes = await fetch(legacyUrl, {
             headers,
-        })).json()
+            signal: AbortSignal.timeout(QQ_SEARCH_TIMEOUT_MS),
+        }).catch(() => null)
+        const legacy = await readSafeQQJson(legacyRes)
         return { songlist: { list: legacy?.data?.list || [] } }
     }
 
@@ -83,16 +112,20 @@ export const fetchQQSearch = async (query, searchType, cookie = '') => {
     }, 'https://c.y.qq.com/soso/fcgi-bin/client_search_cp')
     const legacyResponse = await fetch(legacyUrl, {
         headers,
-        ...(searchType === 2 ? { signal: AbortSignal.timeout(15000) } : {}),
+        signal: AbortSignal.timeout(searchType === 2 ? 15000 : QQ_SEARCH_TIMEOUT_MS),
+    }).catch((err) => {
+        if (searchType === 2) throw err
+        return null
     })
     if (searchType === 2) {
-        if (!legacyResponse.ok) throw new Error(`QQ 音乐接口返回 ${legacyResponse.status}`)
-        const raw = (await legacyResponse.text()).trim()
-        const legacy = raw ? JSON.parse(raw) : null
+        if (!legacyResponse || legacyResponse.ok === false) {
+            throw new Error(`QQ 音乐接口返回 ${legacyResponse?.status || 502}`)
+        }
+        const legacy = await readSafeQQJson(legacyResponse)
         const list = legacy?.data?.album?.list
         return { album: { list: Array.isArray(list) ? list : [] } }
     }
-    const legacy = await legacyResponse.json()
+    const legacy = await readSafeQQJson(legacyResponse)
     const songs = (legacy?.data?.song?.list || []).map((song) => ({
         name: song.songname,
         singer: song.singer || [],
