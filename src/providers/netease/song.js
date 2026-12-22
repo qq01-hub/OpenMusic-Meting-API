@@ -117,6 +117,8 @@ const fetchUrlByLevel = async (id, cookie, level, encodeType) => {
     }
 
     const item = res.data?.[0]
+    // 试听也有合法 URL，按平台标记识别，保留真正的短曲
+    if (item?.freeTrialInfo) return { trialOnly: true }
     const url = item?.url?.replace('http://', 'https://') || ''
     if (!url) return null
 
@@ -167,6 +169,7 @@ export const get_song_url = async (id, cookie = '', options = {}) => {
                 || (tryLevel === 'standard' || tryLevel === 'higher' || tryLevel === 'exhigh' ? 'mp3' : 'flac')
             const result = await fetchUrlByLevel(id, cookie, tryLevel, encode)
             sawNormalResponse = true
+            if (result?.trialOnly) return result
             if (!result?.url) continue
 
             const actualLevel = result.level
