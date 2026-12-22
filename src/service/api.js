@@ -302,6 +302,7 @@ export default async (ctx) => {
             : data
 
         let url = payload?.url || ''
+        let sawTrial = false
         let hadUrlResponse = initialRequestError === null
         let urlFailure = initialRequestError ? musicFailure(initialRequestError, server) : null
         let failoverAttempted = false
@@ -316,7 +317,9 @@ export default async (ctx) => {
                 urlTriedCount = attemptedIds.length
                 attemptedCookies.add(cookie)
                 if (strictQuality && !payload?.verificationRequired) downgradeCandidates.push(storedCookie)
-                if (!payload?.qualityUnavailable) {
+                // 只有试听的账号也要换，但单曲权限不足不计为账号故障
+                if (payload?.trialOnly) sawTrial = true
+                else if (!payload?.qualityUnavailable) {
                     await store.recordCookieUrlFailure(storedCookie.id, id, Boolean(payload?.verificationRequired))
                     // 普通空链重试不再逐账号刷屏，由最终失败汇总统一记录；滑块验证与请求异常仍单独保留
                     if (payload?.verificationRequired || initialRequestError) {
@@ -437,7 +440,12 @@ export default async (ctx) => {
                     : `无可用播放地址（歌曲 ${id}，音质 ${quality || 'standard'}${urlTriedCount > 1 ? `，已尝试 ${urlTriedCount} 个账号` : ''}，可能无版权或需单独购买）`,
             })
             ctx.status(verification ? 422 : 403)
-            return ctx.json({ success: false, error: 'no url', code: verification ? 'MUSIC_VERIFICATION_REQUIRED' : 'MUSIC_URL_UNAVAILABLE' })
+            return ctx.json({
+                success: false,
+                error: 'no url',
+                code: verification ? 'MUSIC_VERIFICATION_REQUIRED' : 'MUSIC_URL_UNAVAILABLE',
+                ...(sawTrial || payload?.trialOnly ? { trialOnly: true } : {}),
+            })
         }
         if (server === 'qishui' && payload?.auth) {
             const wrapped = wrapQishuiPlayPayload(ctx, payload)

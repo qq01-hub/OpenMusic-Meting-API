@@ -549,6 +549,7 @@ export const adminRoutes = (app) => {
             }
             if (type === 'url' && (!data || (typeof data === 'object' && !data.url))) {
                 const verification = data?.verificationRequired === true
+                const trialOnly = data?.trialOnly === true
                 c.set('apiLogContext', {
                     platform: server,
                     requestType: type,
@@ -558,7 +559,12 @@ export const adminRoutes = (app) => {
                         ? `房间账号需要验证，暂无法获取播放地址（歌曲 ${id}）`
                         : `房间账号无可用播放地址（歌曲 ${id}，音质 ${c.req.query('quality') || 'standard'}）`,
                 })
-                return c.json({ success: false, code: verification ? 'MUSIC_VERIFICATION_REQUIRED' : 'MUSIC_URL_UNAVAILABLE', error: verification ? '音乐账号需要完成官方验证' : 'no url' }, verification ? 422 : 403)
+                return c.json({
+                    success: false,
+                    code: verification ? 'MUSIC_VERIFICATION_REQUIRED' : 'MUSIC_URL_UNAVAILABLE',
+                    error: verification ? '音乐账号需要完成官方验证' : 'no url',
+                    ...(trialOnly ? { trialOnly: true } : {}),
+                }, verification ? 422 : 403)
             }
             if (type === 'url' && data && typeof data === 'object') {
                 return c.json({
